@@ -116,12 +116,6 @@ impl CliArgs {
         }
         false
     }
-    pub fn options(&self) -> Option<Options> {
-        if let Some(Command::Options(options)) = &self.command {
-            return Some(options.clone());
-        }
-        None
-    }
     /// The clap command, named after the running distribution rather than after Zellij
     pub fn command_for_distribution() -> clap::Command {
         use clap::CommandFactory;
@@ -753,6 +747,17 @@ pub struct TerminalArgs {
         help = "Start the desktop app without opening a window"
     )]
     pub background: bool,
+
+    #[clap(
+        long,
+        conflicts_with_all = &["session_name", "index", "watch"],
+        help = "Open a new session even if the configuration names one with session_name"
+    )]
+    pub new_session: bool,
+
+    #[clap(skip)]
+    #[serde(skip)]
+    pub from_double_click: bool,
 }
 
 impl TerminalArgs {
