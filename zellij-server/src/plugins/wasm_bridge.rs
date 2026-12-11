@@ -1,18 +1,23 @@
 use super::{PinnedExecutor, PluginId, PluginInstruction};
 use crate::global_async_runtime::get_tokio_runtime;
+use crate::plugins::api_trace::CallKind;
 use crate::plugins::pipes::{
-    apply_pipe_message_to_plugin, pipes_to_block_or_unblock, PendingPipes, PipeStateChange,
+    apply_pipe_message_to_plugin, pipes_to_block_or_unblock, PendingPipes, PipeRelease,
+    PipeStateChange,
 };
-use crate::plugins::plugin_loader::PluginLoader;
+use crate::plugins::plugin_loader::{PluginLoader, LINEAR_MEMORY_LIMIT_BYTES};
 use crate::plugins::plugin_map::{
     AtomicEvent, PluginEnv, PluginMap, PluginMetadata, RemovedPluginAssets, RunningPlugin,
     SharedSlot, Subscriptions,
 };
+use crate::plugins::prompt_requests::{PromptAction, PromptCaller, PromptRequests};
+use crate::plugins::settings_entries::{PluginIdentity, SettingsEntries};
 use crate::plugins::shared::{
     add_slot_job, apply_events_job, apply_pipes_job, client_job, host_settings_job,
     remove_slot_job, resize_job, start_instance_job, visibility_job, wasm_module_exports_function,
     SharedKey, SHARED_MARKER_EXPORT, SHARED_PIPE_CLIENT,
 };
+use zellij_utils::prompt::PromptResult;
 
 use crate::plugins::plugin_worker::MessageToWorker;
 use crate::plugins::shared::SharedEventBatchEntry;
@@ -33,13 +38,15 @@ use url::Url;
 use wasmi::{Engine, Module};
 use zellij_utils::consts::{ZELLIJ_CACHE_DIR, ZELLIJ_SESSION_CACHE_DIR, ZELLIJ_TMP_DIR};
 use zellij_utils::data::{
-    FloatingPaneCoordinates, HostTerminalThemeMode, InputMode, KeybindsVec, LayoutInfo,
-    LayoutWithError, PaneContents, PaneRenderReport, PermissionStatus, PermissionType, PipeMessage,
-    PipeSource,
+    FloatingPaneCoordinates, HostTerminalThemeMode, InputMode, KeybindPresetInfo,
+    KeybindPresetWithError, KeybindsVec, LayoutInfo, LayoutWithError, PaneContents,
+    PaneRenderReport, PermissionStatus, PermissionType, PipeMessage, PipeSource,
 };
+use zellij_utils::diagnostics::{DiagnosticsReport, DiagnosticsSection, PluginErrorLog};
 use zellij_utils::downloader::Downloader;
 use zellij_utils::input::permission::PermissionCache;
 use zellij_utils::plugin_api::event::{event_to_protobuf_with_keybinds, ProtobufEvent};
+use zellij_utils::plugin_api::released_contract;
 
 use prost::Message;
 
@@ -74,8 +81,31 @@ fn make_plugin_url_path_safe(url: String) -> String {
 
 #[derive(Debug, Clone)]
 pub enum EventOrPipeMessage {
-    Event(Event),
-    PipeMessage(PipeMessage),
+    Event(Event, Option<ClientId>),
+    PipeMessage(PipeMessage, Option<ClientId>),
+}
+
+pub const PIPE_POPUP_CLOSED_EXIT_CODE: i32 = 1;
+pub const PIPE_POPUP_ERROR_EXIT_CODE: i32 = 2;
+
+#[derive(Debug, Clone)]
+enum PipePopup {
+    Opening {
+        queued: Vec<PipeMessage>,
+        cli_client_id: ClientId,
+    },
+    Open {
+        plugin_id: PluginId,
+        client_id: ClientId,
+        caller_args: BTreeMap<String, String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum PipePopupRoute {
+    New(PipeMessage),
+    Queued,
+    Deliver(PluginId, ClientId, PipeMessage),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -85,6 +115,7 @@ pub struct PluginRenderAsset {
     pub plugin_id: PluginId,
     pub bytes: Vec<u8>,
     pub cli_pipes: HashMap<String, PipeStateChange>,
+    pub rendered_size: Option<(usize, usize)>,
 }
 
 impl PluginRenderAsset {
@@ -98,6 +129,10 @@ impl PluginRenderAsset {
     }
     pub fn with_pipes(mut self, cli_pipes: HashMap<String, PipeStateChange>) -> Self {
         self.cli_pipes = cli_pipes;
+        self
+    }
+    pub fn rendered_at(mut self, rows: usize, columns: usize) -> Self {
+        self.rendered_size = Some((rows, columns));
         self
     }
 }
@@ -119,6 +154,7 @@ pub struct LoadingContext {
     pub keybinds: SharedKeybinds,
     pub plugin_dir: PathBuf,
     pub size: Size,
+    pub api_trace: super::api_trace::ApiTrace,
 }
 
 impl LoadingContext {
@@ -168,6 +204,7 @@ impl LoadingContext {
             tab_index,
             plugin_dir: wasm_bridge.plugin_dir.clone(),
             size,
+            api_trace: wasm_bridge.api_trace.clone(),
         }
     }
     pub fn update_plugin_path(&mut self, new_path: PathBuf) {
@@ -194,6 +231,7 @@ fn shared_event_context(
     let slot_id = match event {
         Event::Key(..)
         | Event::Mouse(..)
+        | Event::MouseWithModifiers(..)
         | Event::PastedText(..)
         | Event::Visible(..)
         | Event::PermissionRequestResult(..)
@@ -207,7 +245,39 @@ fn shared_event_context(
     EventContext { slot_id, client_id }
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct HoverGenerations {
+    latest: HashMap<(PluginId, ClientId), u64>,
+}
+
+impl HoverGenerations {
+    pub fn queue(&mut self, plugin_id: PluginId, client_id: ClientId) -> u64 {
+        let generation = self.latest.entry((plugin_id, client_id)).or_insert(0);
+        *generation += 1;
+        *generation
+    }
+    pub fn is_superseded(&self, plugin_id: PluginId, client_id: ClientId, generation: u64) -> bool {
+        self.latest
+            .get(&(plugin_id, client_id))
+            .map(|latest| *latest != generation)
+            .unwrap_or(false)
+    }
+}
+
+pub(crate) fn subscription_event_type(
+    event: &Event,
+) -> Result<EventType, <EventType as FromStr>::Err> {
+    EventType::from_str(&event.to_string()).map(|event_type| {
+        if event_type == EventType::MouseWithModifiers {
+            EventType::Mouse
+        } else {
+            event_type
+        }
+    })
+}
+
 pub struct WasmBridge {
+    latest_hovers: Arc<Mutex<HoverGenerations>>,
     connected_clients: Arc<Mutex<Vec<ClientId>>>,
     senders: ThreadSenders,
     plugin_dir: PathBuf,
@@ -222,6 +292,15 @@ pub struct WasmBridge {
     // message,
     // payload>
     loading_plugins: HashSet<(PluginId, RunPlugin)>, // tracks loading plugins without handles
+    /// Plugins asked for by an alias that resolved to nothing, by the alias:
+    /// each still has a pane showing why, and an error log, until it closes.
+    unresolved_aliases: HashMap<PluginId, String>,
+    /// Plugins whose load failed, by what they were to load from. Off the
+    /// loading list, so a pipe or a load for the same location starts
+    /// afresh instead of waiting on a load that's over; named here for
+    /// their error log until their pane closes.
+    failed_loads: HashMap<PluginId, RunPlugin>,
+    plugins_to_unload_once_loaded: HashSet<PluginId>,
     pending_plugin_reloads: HashSet<RunPlugin>,
     path_to_default_shell: PathBuf,
     watcher: Option<Debouncer<RecommendedWatcher, RecommendedCache>>,
@@ -231,9 +310,13 @@ pub struct WasmBridge {
     cached_plugin_map:
         HashMap<RunPluginLocation, HashMap<PluginUserConfiguration, Vec<(PluginId, ClientId)>>>,
     pending_pipes: PendingPipes,
+    pipe_popups: HashMap<String, PipePopup>,
+    prompt_requests: PromptRequests,
     layout_dir: Option<PathBuf>,
     available_layouts: Vec<LayoutInfo>,
     available_layout_errors: Vec<LayoutWithError>,
+    available_keybind_presets: Vec<KeybindPresetInfo>,
+    available_keybind_preset_errors: Vec<KeybindPresetWithError>,
     default_mode: InputMode,
     default_keybinds: SharedKeybinds,
     keybinds: HashMap<ClientId, SharedKeybinds>,
@@ -241,11 +324,17 @@ pub struct WasmBridge {
     downloader: Downloader,
     previous_pane_render_report: Option<PaneRenderReport>,
     last_host_terminal_theme_mode: Option<HostTerminalThemeMode>,
+    pub last_global_attention: Option<zellij_utils::attention::GlobalAttention>,
+    pub session_history_infos: HashMap<ClientId, zellij_utils::session_history::SessionHistoryInfo>,
     pub last_session_save_time: Arc<Mutex<Option<u64>>>, // milliseconds since UNIX epoch
     shared_instances: HashMap<PluginId, SharedInstanceInfo>,
     shared_keys: HashMap<SharedKey, PluginId>,
     shared_slot_owner: HashMap<PluginId, PluginId>,
     shared_module_kinds: HashMap<String, bool>,
+    settings_entries: SettingsEntries,
+    plugin_errors: super::error_log::PluginErrorLogs,
+    process_rss: crate::diagnostics::ProcessRss,
+    api_trace: super::api_trace::ApiTrace,
 }
 
 impl WasmBridge {
@@ -292,27 +381,41 @@ impl WasmBridge {
             cached_resizes_for_pending_plugins: HashMap::new(),
             cached_worker_messages: HashMap::new(),
             loading_plugins: HashSet::new(),
+            unresolved_aliases: HashMap::new(),
+            failed_loads: HashMap::new(),
+            plugins_to_unload_once_loaded: HashSet::new(),
             pending_plugin_reloads: HashSet::new(),
             zellij_cwd,
             session_env_vars,
             default_shell,
             cached_plugin_map: HashMap::new(),
             pending_pipes: Default::default(),
+            pipe_popups: HashMap::new(),
+            prompt_requests: PromptRequests::default(),
             layout_dir,
             available_layouts,
             available_layout_errors,
+            available_keybind_presets: vec![],
+            available_keybind_preset_errors: vec![],
             default_mode,
             default_keybinds,
             keybinds: HashMap::new(),
             base_modes: HashMap::new(),
             downloader,
             previous_pane_render_report: None,
+            latest_hovers: Arc::new(Mutex::new(HoverGenerations::default())),
             last_host_terminal_theme_mode: None,
+            last_global_attention: None,
+            session_history_infos: HashMap::new(),
             last_session_save_time: Arc::new(Mutex::new(None)),
             shared_instances: HashMap::new(),
             shared_keys: HashMap::new(),
             shared_slot_owner: HashMap::new(),
             shared_module_kinds: HashMap::new(),
+            settings_entries: SettingsEntries::default(),
+            plugin_errors: Default::default(),
+            process_rss: Default::default(),
+            api_trace: Default::default(),
         }
     }
     pub fn load_plugin(
@@ -398,7 +501,10 @@ impl WasmBridge {
                             &self.senders,
                             plugin_id,
                             &mut loading_indication,
-                            format!("Failed to resolve plugin: {}", run.location),
+                            super::error_log::FailureAbout {
+                                reason: "Failed to resolve plugin",
+                                about: run.location.to_string(),
+                            },
                             Some(client_id),
                         );
                         return Ok((plugin_id, client_id));
@@ -455,6 +561,16 @@ impl WasmBridge {
                                         &mut loading_indication,
                                         e,
                                         Some(client_id),
+                                    );
+                                    // Ended as any load is: what waited for
+                                    // it goes through, and it leaves the
+                                    // loading list, so a later pipe or load
+                                    // for it starts afresh.
+                                    let _ = senders.send_to_plugin(
+                                        PluginInstruction::ApplyCachedEvents {
+                                            plugin_ids: vec![plugin_id],
+                                            done_receiving_permissions: false,
+                                        },
                                     );
                                     return;
                                 },
@@ -570,11 +686,188 @@ impl WasmBridge {
         }
         Ok((plugin_id, client_id))
     }
+    /// The events and size kept for a plugin while it loads, dropped once
+    /// its pane closed: nothing would get them. Kept, they would keep the
+    /// plugin's instances for other clients from hearing events, and have
+    /// every action converted for a replay that never comes.
+    pub fn forget_pending_events(&mut self, plugin_id: PluginId) {
+        self.cached_events_for_pending_plugins.remove(&plugin_id);
+        self.cached_resizes_for_pending_plugins.remove(&plugin_id);
+    }
+    /// A load that failed, reported before the `ApplyCachedEvents` that ends
+    /// it as any load. Its location is kept for its error log, once it's off
+    /// the loading list with no instance to name it, and a CLI pipe left
+    /// waiting on a client with no instance to answer it is released. The
+    /// rest is the load's end: what waited for it goes to the plugin's
+    /// instances in the plugin map, such as the previous one of a reload,
+    /// the plugin's for other clients, or one whose own `load` trapped (the
+    /// loader adds it before calling `load`, and Zellij keeps a crashed
+    /// instance until its pane closes or it's reloaded); unless it waits on
+    /// a permission answer, which ends it instead. A later pipe or load for
+    /// its location starts afresh if no instance of it remains.
+    pub fn load_failed(&mut self, plugin_id: PluginId) {
+        if let Some(run_plugin) = self.run_plugin_of_loading_plugin_id(plugin_id).cloned() {
+            self.failed_loads.insert(plugin_id, run_plugin);
+        }
+        self.release_pipes_of_failed_load(plugin_id);
+    }
+    /// A reload queued for `run_plugin` while `pid` loaded it, once `pid`'s
+    /// pane closed. Another plugin of the same location and configuration
+    /// still loading takes it when its load ends. Otherwise it's taken now:
+    /// it goes to those that run, and nothing is left for the next one
+    /// loaded, which would be reloaded as soon as it loaded.
+    fn drop_reloads_queued_for(&mut self, pid: PluginId, run_plugin: &RunPlugin) {
+        let still_loading = self
+            .loading_plugins
+            .iter()
+            .any(|(id, loading)| *id != pid && same_plugin(loading, run_plugin));
+        if still_loading || !self.take_queued_reload(run_plugin) {
+            return;
+        }
+        let survivors: BTreeSet<PluginId> = self
+            .all_plugin_ids_for_plugin_location(&run_plugin.location, &run_plugin.configuration)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|id| *id != pid)
+            .collect();
+        for survivor in survivors {
+            self.reload_plugin_with_id(survivor).non_fatal();
+        }
+    }
+    /// Takes the reload queued for `run_plugin`'s location and
+    /// configuration, if any.
+    fn take_queued_reload(&mut self, run_plugin: &RunPlugin) -> bool {
+        let queued = self.pending_plugin_reloads.len();
+        self.pending_plugin_reloads
+            .retain(|pending| !same_plugin(pending, run_plugin));
+        self.pending_plugin_reloads.len() != queued
+    }
+    /// A CLI pipe waiting on a failed load, for a client with no instance of
+    /// the plugin to answer it.
+    fn release_pipes_of_failed_load(&mut self, plugin_id: PluginId) {
+        let running_for = self.clients_with_instance_of(plugin_id);
+        self.release_unanswerable_cli_pipes(plugin_id, &running_for);
+    }
+    fn clients_with_instance_of(&self, plugin_id: PluginId) -> HashSet<ClientId> {
+        self.plugin_map
+            .lock()
+            .unwrap()
+            .all_plugin_ids()
+            .into_iter()
+            .filter(|(running_plugin_id, _)| *running_plugin_id == plugin_id)
+            .map(|(_, client_id)| client_id)
+            .collect()
+    }
+    /// Whether `plugin_id` failed before any load of it began, as a
+    /// `zellij:` built-in that doesn't exist: no load runs, no instance is
+    /// there, and nothing will answer what's sent to it.
+    pub fn load_never_began(&self, plugin_id: PluginId) -> bool {
+        !self.shared_slot_owner.contains_key(&plugin_id)
+            && self.run_plugin_of_loading_plugin_id(plugin_id).is_none()
+            && self.clients_with_instance_of(plugin_id).is_empty()
+    }
+    /// Releases the CLI pipes waiting on `plugin_id` that no instance among
+    /// `answering` can answer, as its load fails or ends, or its pane
+    /// closes: nothing will.
+    ///
+    /// - Those registered for it as being processed, for clients with no
+    ///   instance (attached or gone since), or for any client if it has
+    ///   none, cached or not (a
+    ///   popup's pipe isn't). They're released through that bookkeeping, so
+    ///   a pipe still processed elsewhere, as by its instances that do
+    ///   exist, waits for them.
+    /// - Those whose messages wait in its cache, while it loads, for a
+    ///   client with no instance, or for any instance when there's none:
+    ///   those messages leave the cache. One registered for no client, as in
+    ///   a session with none attached, is released directly.
+    fn release_unanswerable_cli_pipes(
+        &mut self,
+        plugin_id: PluginId,
+        answering: &HashSet<ClientId>,
+    ) {
+        let answered = |target: &Option<ClientId>| match target {
+            Some(client_id) => answering.contains(client_id),
+            None => !answering.is_empty(),
+        };
+        let mut unanswerable: Vec<(String, Option<ClientId>)> = vec![];
+        if let Some(cached) = self.cached_events_for_pending_plugins.get_mut(&plugin_id) {
+            cached.retain(|waiting| match waiting {
+                EventOrPipeMessage::PipeMessage(pipe_message, target) => {
+                    match &pipe_message.source {
+                        PipeSource::Cli(pipe_id) if !answered(target) => {
+                            unanswerable.push((pipe_id.clone(), *target));
+                            false
+                        },
+                        _ => true,
+                    }
+                },
+                EventOrPipeMessage::Event(..) => true,
+            });
+        }
+        let mut releases = if answering.is_empty() {
+            self.pending_pipes.unload_plugin(&plugin_id)
+        } else {
+            // Clients that have left included: their registrations stay,
+            // with no instance of theirs to clear them.
+            self.pending_pipes
+                .unload_plugin_clients_other_than(&plugin_id, answering)
+        };
+        for (pipe_id, target) in unanswerable {
+            if self.pending_pipes.is_finished(&pipe_id)
+                || releases.iter().any(|release| release.pipe_id == pipe_id)
+            {
+                continue;
+            }
+            if self.pending_pipes.is_pending(&pipe_id) {
+                if let Some(client_id) = target {
+                    releases.extend(
+                        self.pending_pipes
+                            .unload_plugin_client(&plugin_id, &client_id),
+                    );
+                }
+            } else {
+                releases.push(PipeRelease {
+                    pipe_id,
+                    exit_code: None,
+                });
+            }
+        }
+        self.send_pipe_releases(releases);
+    }
+    /// After a load: a plugin asked for by an alias that resolved to
+    /// nothing failed under that alias, and its error log says so.
+    pub fn remember_unresolved_alias(
+        &mut self,
+        plugin_id: PluginId,
+        run_plugin: &Option<RunPlugin>,
+        run_plugin_or_alias: &RunPluginOrAlias,
+    ) {
+        if run_plugin.is_none() {
+            self.unresolved_aliases
+                .insert(plugin_id, run_plugin_or_alias.location_string());
+        }
+    }
     pub fn unload_plugin(&mut self, pid: PluginId) -> Result<()> {
         info!("Bye from plugin {}", &pid);
+        self.plugin_errors.forget(pid);
+        self.unresolved_aliases.remove(&pid);
+        self.failed_loads.remove(&pid);
+        let _ = self
+            .senders
+            .send_to_screen(ScreenInstruction::ClearLiveViewsOfPlugin(pid));
         if self.shared_slot_owner.contains_key(&pid) {
             self.unload_shared_slot(pid);
             return Ok(());
+        }
+        if let Some(run_plugin) = self.run_plugin_of_loading_plugin_id(pid).cloned() {
+            self.loading_plugins
+                .retain(|(loading_plugin_id, _)| *loading_plugin_id != pid);
+            self.plugins_to_unload_once_loaded.insert(pid);
+            // Unloaded as soon as it loads, if it ever does: what waited for
+            // it goes, and CLI pipes among it are released.
+            self.release_unanswerable_cli_pipes(pid, &HashSet::new());
+            self.forget_pending_events(pid);
+            self.drop_reloads_queued_for(pid, &run_plugin);
         }
 
         // Remove from plugin_map on main thread
@@ -621,7 +914,12 @@ impl WasmBridge {
                             Err(e) => {
                                 log::error!("{:?}", e);
                                 let stringified_error = format!("{:?}", e).replace("\n", "\n\r");
-                                handle_plugin_crash(plugin_id, stringified_error, senders.clone());
+                                handle_plugin_crash(
+                                    plugin_id,
+                                    stringified_error,
+                                    senders.clone(),
+                                    took_reported_panic(&rp),
+                                );
                             },
                         }
                         let cache_dir = rp.store.data().plugin_own_data_dir.clone();
@@ -650,13 +948,17 @@ impl WasmBridge {
 
         // Main thread cleanup
         self.cached_plugin_map.clear();
-        let mut pipes_to_unblock = self.pending_pipes.unload_plugin(&pid);
-        for pipe_name in pipes_to_unblock.drain(..) {
-            let _ = self
-                .senders
-                .send_to_server(ServerInstruction::UnblockCliPipeInput(pipe_name))
-                .context("failed to unblock input pipe");
-        }
+        let pipes_to_release = self.pending_pipes.unload_plugin(&pid);
+        self.send_pipe_releases(pipes_to_release);
+        self.forget_pipe_popups_of_plugin(pid);
+        let _ = self
+            .senders
+            .send_to_background_jobs(BackgroundJob::SessionSuggestions(
+                crate::session_suggestions::SessionSuggestionsJob::Unsubscribe { plugin_id: pid },
+            ));
+        let prompt_actions = self.prompt_requests.plugin_unloaded(pid);
+        self.apply_prompt_actions(prompt_actions);
+        self.settings_entries_changed(|entries| entries.plugin_unloaded(pid));
         let plugin_list = self.plugin_map.lock().unwrap().list_plugins();
         let _ = self
             .senders
@@ -665,6 +967,13 @@ impl WasmBridge {
         Ok(())
     }
     pub fn reload_plugin_with_id(&mut self, plugin_id: u32) -> Result<()> {
+        let _ = self
+            .senders
+            .send_to_screen(ScreenInstruction::ClearLiveViewsOfPlugin(plugin_id));
+        let prompt_actions = self.prompt_requests.caller_reloaded(plugin_id);
+        self.apply_prompt_actions(prompt_actions);
+        // the reloaded plugin registers again if it still wants an entry
+        self.unregister_settings_entry(plugin_id);
         if let Some(instance_id) = self.shared_instance_of(plugin_id) {
             self.reload_shared_instance(instance_id);
             return Ok(());
@@ -673,8 +982,26 @@ impl WasmBridge {
             log::error!("Failed to find plugin with id: {}", plugin_id);
             return Ok(());
         };
+        // What the reload needs, before it marks the plugin loading: one
+        // that can't start must not leave it loading for good, with what
+        // comes for it waiting on a load that never ends.
+        let Some(first_client_id) = self.get_first_client_id() else {
+            log::error!("No connected clients, cannot reload plugin.");
+            return Ok(());
+        };
+        let Some(plugin_config) = self.plugin_config_of_plugin_id(plugin_id) else {
+            log::error!("Could not find running plugin with id: {}", plugin_id);
+            return Ok(());
+        };
+        let Some(size) = self.size_of_plugin_id(plugin_id) else {
+            log::error!(
+                "Could not find size of running plugin with id: {}",
+                plugin_id
+            );
+            return Ok(());
+        };
 
-        let (rows, columns) = self.size_of_plugin_id(plugin_id).unwrap_or((0, 0));
+        let (rows, columns) = size;
         self.cached_events_for_pending_plugins
             .insert(plugin_id, vec![]);
         self.cached_resizes_for_pending_plugins
@@ -686,22 +1013,7 @@ impl WasmBridge {
 
         let plugin_executor = self.plugin_executor.clone();
 
-        let Some(first_client_id) = self.get_first_client_id() else {
-            log::error!("No connected clients, cannot reload plugin.");
-            return Ok(());
-        };
-        let Some(plugin_config) = self.plugin_config_of_plugin_id(plugin_id) else {
-            log::error!("Could not find running plugin with id: {}", plugin_id);
-            return Ok(());
-        };
         let tab_index = self.tab_index_of_plugin_id(plugin_id);
-        let Some(size) = self.size_of_plugin_id(plugin_id) else {
-            log::error!(
-                "Could not find size of running plugin with id: {}",
-                plugin_id
-            );
-            return Ok(());
-        };
         let size = Size {
             rows: size.0,
             cols: size.1,
@@ -770,7 +1082,9 @@ impl WasmBridge {
                 return Ok(());
             }
         }
-        if self.plugin_is_currently_being_loaded(&run_plugin.location) {
+        // Queued for when the load of the same plugin ends: another
+        // configuration's load is no reason to wait.
+        if self.plugin_is_currently_being_loaded(run_plugin) {
             self.pending_plugin_reloads.insert(run_plugin.clone());
             return Ok(());
         }
@@ -818,7 +1132,11 @@ impl WasmBridge {
                 .insert(plugin_id, (rows, columns));
 
             let loading_indication = LoadingIndication::new(run_plugin.location.to_string());
-            self.start_plugin_loading_indication(&[plugin_id], &loading_indication);
+            self.start_plugin_loading_indication_for_client(
+                plugin_id,
+                client_id,
+                &loading_indication,
+            );
             self.loading_plugins.insert((plugin_id, run_plugin.clone()));
 
             let plugin_executor = self.plugin_executor.clone();
@@ -882,6 +1200,23 @@ impl WasmBridge {
                         },
                         Err(e) => {
                             log::error!("Failed to load plugin for new client: {}", e);
+                            // Its log, as any failed load's; then it ends as
+                            // any load does.
+                            super::error_log::report(
+                                &senders,
+                                plugin_id,
+                                zellij_utils::diagnostics::PluginErrorKind::LoadFailed,
+                                None,
+                                None,
+                                super::error_log::Message::new(
+                                    &super::error_log::LoadFailure::redacted_reason(&e),
+                                    &format!("{e:?}"),
+                                ),
+                            );
+                            let _ = senders.send_to_plugin(PluginInstruction::ApplyCachedEvents {
+                                plugin_ids: vec![plugin_id],
+                                done_receiving_permissions: false,
+                            });
                         },
                     }
                 },
@@ -975,14 +1310,24 @@ impl WasmBridge {
                                             plugin_id,
                                             client_id,
                                             rendered_bytes.as_bytes().to_vec(),
-                                        );
+                                        )
+                                        .rendered_at(new_rows, new_columns);
                                         senders
                                             .send_to_screen(ScreenInstruction::PluginBytes(vec![
                                                 plugin_render_asset,
                                             ]))
                                             .unwrap();
                                     },
-                                    Err(e) => log::error!("{}", e),
+                                    Err(e) => {
+                                        log::error!("{}", e);
+                                        let message = format!("{:?}", e).replace("\n", "\n\r");
+                                        handle_plugin_crash(
+                                            plugin_id,
+                                            message,
+                                            senders.clone(),
+                                            took_reported_panic(&running_plugin),
+                                        );
+                                    },
                                 }
                             }
                         }
@@ -1010,6 +1355,7 @@ impl WasmBridge {
                 }
             }
         }
+        self.fill_in_current_session_plugins(&mut updates);
         updates = self.dispatch_shared_updates(updates, shutdown_sender.clone());
         let plugins_to_update: Vec<(
             PluginId,
@@ -1037,11 +1383,22 @@ impl WasmBridge {
             for (plugin_id, client_id, running_plugin, subscriptions) in &plugins_to_update {
                 let subs = subscriptions.lock().unwrap().clone();
                 // FIXME: This is very janky... Maybe I should write my own macro for Event -> EventType?
-                if let Ok(event_type) = EventType::from_str(&event.to_string()) {
+                if let Ok(event_type) = subscription_event_type(&event) {
                     if (subs.contains(&event_type)
                         || event_type == EventType::PermissionRequestResult)
                         && Self::message_is_directed_at_plugin(pid, cid, plugin_id, client_id)
                     {
+                        let hover_generation = if is_hover(&event) {
+                            Some(
+                                self.latest_hovers
+                                    .lock()
+                                    .unwrap()
+                                    .queue(*plugin_id, *client_id),
+                            )
+                        } else {
+                            None
+                        };
+                        let latest_hovers = self.latest_hovers.clone();
                         // Execute directly on pinned thread (no async I/O needed for event processing)
                         plugin_executor.execute_for_plugin(*plugin_id, {
                             let plugin_id = *plugin_id;
@@ -1056,6 +1413,15 @@ impl WasmBridge {
                                   _plugin_cache,
                                   _engine| {
                                 let _s = _s; // guard to allow the task to complete before cleanup/shutdown
+                                if let Some(generation) = hover_generation {
+                                    let superseded = latest_hovers
+                                        .lock()
+                                        .unwrap()
+                                        .is_superseded(plugin_id, client_id, generation);
+                                    if superseded {
+                                        return;
+                                    }
+                                }
                                 let mut running_plugin = running_plugin.lock().unwrap();
                                 let mut plugin_render_assets = vec![];
                                 match apply_event_to_plugin(
@@ -1067,11 +1433,12 @@ impl WasmBridge {
                                     senders.clone(),
                                     &plugin_subs,
                                 ) {
-                                    Ok(()) => {
+                                    Ok(true) => {
                                         let _ = senders.send_to_screen(
                                             ScreenInstruction::PluginBytes(plugin_render_assets),
                                         );
                                     },
+                                    Ok(false) => {},
                                     Err(e) => {
                                         log::error!("{:?}", e);
 
@@ -1083,6 +1450,7 @@ impl WasmBridge {
                                             plugin_id,
                                             stringified_error,
                                             senders.clone(),
+                                            took_reported_panic(&running_plugin),
                                         );
                                     },
                                 }
@@ -1095,14 +1463,277 @@ impl WasmBridge {
 
         // loop once more to update the cached events for the pending plugins (probably currently
         // being loaded, we'll send them these events when they load)
-        for (pid, _cid, event) in updates.drain(..) {
+        for (pid, cid, event) in updates.drain(..) {
+            if self.cached_events_for_pending_plugins.is_empty() {
+                break;
+            }
+            if !kept_for_replay(&event) {
+                continue;
+            }
             for (plugin_id, cached_events) in self.cached_events_for_pending_plugins.iter_mut() {
                 if pid.is_none() || pid.as_ref() == Some(plugin_id) {
-                    cached_events.push(EventOrPipeMessage::Event(event.clone()));
+                    cached_events.push(EventOrPipeMessage::Event(event.clone(), cid));
                 }
             }
         }
         Ok(())
+    }
+    // The screen reports the current session without its plugins, because only this thread
+    // knows which plugins are running.
+    fn fill_in_current_session_plugins(
+        &self,
+        updates: &mut [(Option<PluginId>, Option<ClientId>, Event)],
+    ) {
+        let mut plugin_list = None;
+        for (_plugin_id, _client_id, event) in updates.iter_mut() {
+            if let Event::SessionUpdate(sessions, _resurrectable_sessions) = event {
+                let plugin_list = plugin_list
+                    .get_or_insert_with(|| self.plugin_map.lock().unwrap().list_plugins());
+                for session in sessions.iter_mut().filter(|s| s.is_current_session) {
+                    session.populate_plugin_list(plugin_list.clone());
+                }
+            }
+        }
+    }
+    /// Whether diagnostics leave out what plugins pass to their commands
+    /// (`redact_diagnostics`).
+    pub fn redacts_diagnostics(&self) -> bool {
+        self.api_trace.redacts()
+    }
+    /// From the configuration, at startup and when a client changes it.
+    /// Error logs and plugin locations follow it in every report made
+    /// after; trace records, in those recorded after, and those waiting
+    /// are dropped when it comes on.
+    pub fn set_redacting_diagnostics(&self, redact: bool) {
+        self.api_trace.set_redacting(redact);
+    }
+    /// The plugin thread's share of a diagnostics report: the Plugins and
+    /// PluginErrors sections, and the process and plugin totals of the
+    /// Memory section.
+    pub fn fill_diagnostics(&self, report: &mut DiagnosticsReport) {
+        // Read once, so the whole report follows one policy and says which.
+        let redact = self.redacts_diagnostics();
+        report.redacted = redact;
+        let wants_plugins = report.sections.contains(&DiagnosticsSection::Plugins);
+        let wants_errors = report.sections.contains(&DiagnosticsSection::PluginErrors);
+        if !wants_plugins && !wants_errors && report.memory.is_none() {
+            return;
+        }
+        let (listed, linear_memory) = {
+            let mut plugin_map = self.plugin_map.lock().unwrap();
+            let listed = if wants_plugins || wants_errors {
+                plugin_map.list_plugins()
+            } else {
+                BTreeMap::new()
+            };
+            (listed, plugin_map.linear_memory_by_plugin())
+        };
+        if let Some(memory) = report.memory.as_mut() {
+            memory.process_rss_bytes = self.process_rss.bytes();
+            memory.plugin_linear_memory_bytes = linear_memory
+                .values()
+                .map(|plugin| plugin.total_bytes)
+                .sum();
+        }
+        if !wants_plugins && !wants_errors {
+            return;
+        }
+        let identities = self.diagnostics_identities(listed, redact);
+        if wants_errors {
+            let cap = report.error_records_per_plugin;
+            report.plugin_errors = self
+                .plugin_errors
+                .logs(redact)
+                .map(|(plugin_id, total, mut records)| {
+                    // The latest ones, as the request asked.
+                    if let Some(cap) = cap {
+                        let older = records.len().saturating_sub(cap as usize);
+                        records.drain(..older);
+                    }
+                    (plugin_id, total, records)
+                })
+                .map(|(plugin_id, total, records)| PluginErrorLog {
+                    plugin_id,
+                    location: identities
+                        .get(&plugin_id)
+                        .map(|identity| identity.location.clone())
+                        .or_else(|| self.location_of_loading_plugin(plugin_id, redact))
+                        .unwrap_or_default(),
+                    total,
+                    records,
+                })
+                .collect();
+        }
+        if wants_plugins {
+            let executor_threads = self.plugin_executor.diagnostics();
+            report.plugins = crate::diagnostics::collect_plugins(
+                identities,
+                &linear_memory,
+                &executor_threads,
+                LINEAR_MEMORY_LIMIT_BYTES as u64,
+            );
+            report.plugin_executor_threads = executor_threads;
+        }
+    }
+    /// Who each plugin is, for diagnostics. A shared plugin's slots are
+    /// listed as plugins of their own; they are folded into their instance.
+    fn diagnostics_identities(
+        &self,
+        listed: BTreeMap<PluginId, RunPlugin>,
+        redact: bool,
+    ) -> BTreeMap<PluginId, crate::diagnostics::PluginIdentity> {
+        let mut identities: BTreeMap<PluginId, crate::diagnostics::PluginIdentity> = listed
+            .into_iter()
+            .filter(|(plugin_id, _)| !self.shared_slot_owner.contains_key(plugin_id))
+            .map(|(plugin_id, run_plugin)| {
+                let identity = crate::diagnostics::PluginIdentity {
+                    location: crate::diagnostics::location_for_report(&run_plugin.location, redact),
+                    shared_slots: None,
+                };
+                (plugin_id, identity)
+            })
+            .collect();
+        for (instance_id, info) in &self.shared_instances {
+            let identity = crate::diagnostics::PluginIdentity {
+                location: crate::diagnostics::location_for_report(
+                    &info.loading_context.plugin_config.location,
+                    redact,
+                ),
+                shared_slots: Some(info.slots.iter().copied().collect()),
+            };
+            identities.insert(*instance_id, identity);
+        }
+        identities
+    }
+    /// Turns the API trace on while some plugin may read it and subscribes
+    /// to it, and off when none does. Readers that unloaded or unsubscribed
+    /// since are dropped first.
+    pub fn refresh_api_trace(&mut self) {
+        {
+            let plugin_map = self.plugin_map.lock().unwrap();
+            self.api_trace.retain_readers(|reader| {
+                plugin_map.subscribes_to(reader, EventType::PluginApiTrace)
+            });
+        }
+        let reading = !self.api_trace.readers().is_empty();
+        if self.api_trace.set_active(reading) && reading {
+            self.api_trace.start_flusher(self.senders.clone());
+        }
+    }
+    /// Sends the trace records waiting to the trace's readers. Recounts them
+    /// first: a reader that unloaded (shared plugins unload on an executor
+    /// thread) turns the trace off within one flush.
+    ///
+    /// Every flush empties the trace's buffer. A reader still working through
+    /// its previous batch, or whose plugin is still loading, misses this one,
+    /// and its next batch counts what it missed as dropped: a stalled reader
+    /// holds nobody else back, and nothing piles up for it.
+    pub fn flush_api_trace(&mut self, shutdown_sender: Sender<()>) -> Result<()> {
+        self.refresh_api_trace();
+        // One snapshot says both whose records stay out and who gets them.
+        let readers = self.api_trace.readers();
+        let excluded: BTreeSet<PluginId> =
+            readers.iter().map(|(plugin_id, _)| *plugin_id).collect();
+        let Some(batch) = self.api_trace.take_batch(&excluded) else {
+            return Ok(());
+        };
+        let mut updates = vec![];
+        let mut deliveries = vec![];
+        for reader in readers {
+            let (plugin_id, client_id) = reader;
+            // Its events are cached for when it loads, but a trace batch
+            // isn't: it would be stale by then.
+            if self
+                .cached_events_for_pending_plugins
+                .contains_key(&plugin_id)
+            {
+                self.api_trace.miss(reader, &batch);
+                continue;
+            }
+            let Some((batch, delivery)) = self.api_trace.batch_for(reader, &batch) else {
+                continue;
+            };
+            updates.push((Some(plugin_id), client_id, Event::PluginApiTrace(batch)));
+            deliveries.push((plugin_id, delivery));
+        }
+        if updates.is_empty() {
+            // Every reader missed it.
+            return Ok(());
+        }
+        self.update_plugins(updates, shutdown_sender)?;
+        // A plugin's executor runs its jobs in order: when this one runs, the
+        // reader is past the batch. Dropped unrun (the plugin unloaded, or
+        // its executor is gone), it lets the reader's next batch go all the
+        // same.
+        for (plugin_id, delivery) in deliveries {
+            let executor_plugin_id = self.shared_instance_of(plugin_id).unwrap_or(plugin_id);
+            self.plugin_executor.execute_for_plugin(
+                executor_plugin_id,
+                move |_senders, _plugin_map, _connected_clients, _plugin_cache, _engine| {
+                    drop(delivery);
+                },
+            );
+        }
+        Ok(())
+    }
+    /// Errors a plugin ran into, from whichever thread hit them, and how
+    /// many never made it here. A slot of a shared plugin is recorded under
+    /// its instance; errors that arrive after their plugin unloaded are
+    /// dropped.
+    pub fn record_plugin_errors(
+        &mut self,
+        plugin_id: PluginId,
+        arrivals: super::error_log::Arrivals,
+    ) {
+        let plugin_id = self
+            .shared_slot_owner
+            .get(&plugin_id)
+            .copied()
+            .unwrap_or(plugin_id);
+        let is_loaded = self.shared_instances.contains_key(&plugin_id)
+            || self
+                .plugin_map
+                .lock()
+                .unwrap()
+                .run_plugin_of_plugin_id(plugin_id)
+                .is_some()
+            // One that failed before it was registered, such as a download
+            // that failed: it stays listed as loading until its pane closes,
+            // which forgets its errors.
+            || self
+                .loading_plugins
+                .iter()
+                .any(|(loading_plugin_id, _)| *loading_plugin_id == plugin_id)
+            || self.failed_loads.contains_key(&plugin_id)
+            || self.unresolved_aliases.contains_key(&plugin_id);
+        if is_loaded {
+            self.plugin_errors.take(plugin_id, arrivals);
+        }
+    }
+    /// Where a plugin that is still loading, or failed to, comes from, as
+    /// reports show it.
+    fn location_of_loading_plugin(&self, plugin_id: PluginId, redact: bool) -> Option<String> {
+        self.loading_plugins
+            .iter()
+            .find(|(loading_plugin_id, _)| *loading_plugin_id == plugin_id)
+            .map(|(_, run_plugin)| {
+                crate::diagnostics::location_for_report(&run_plugin.location, redact)
+            })
+            .or_else(|| {
+                let run_plugin = self.failed_loads.get(&plugin_id)?;
+                Some(crate::diagnostics::location_for_report(
+                    &run_plugin.location,
+                    redact,
+                ))
+            })
+            .or_else(|| {
+                let alias = self.unresolved_aliases.get(&plugin_id)?;
+                Some(if redact {
+                    zellij_utils::diagnostics::redacted_plugin_location(alias)
+                } else {
+                    alias.clone()
+                })
+            })
     }
     pub fn get_plugin_cwd(&self, plugin_id: PluginId, client_id: ClientId) -> Option<PathBuf> {
         if let Some(instance_id) = self.shared_instance_of(plugin_id) {
@@ -1354,6 +1985,7 @@ impl WasmBridge {
                                         plugin_id,
                                         stringified_error,
                                         senders.clone(),
+                                        took_reported_panic(&running_plugin),
                                     );
                                 },
                             }
@@ -1371,7 +2003,10 @@ impl WasmBridge {
                 .collect();
             for (plugin_id, cached_events) in self.cached_events_for_pending_plugins.iter_mut() {
                 if message_pid.is_none() || message_pid.as_ref() == Some(plugin_id) {
-                    cached_events.push(EventOrPipeMessage::PipeMessage(pipe_message.clone()));
+                    cached_events.push(EventOrPipeMessage::PipeMessage(
+                        pipe_message.clone(),
+                        message_cid,
+                    ));
                     if let PipeSource::Cli(pipe_id) = &pipe_message.source {
                         for client_id in &all_connected_clients {
                             if Self::message_is_directed_at_plugin(
@@ -1398,6 +2033,20 @@ impl WasmBridge {
     ) -> Result<()> {
         let mut applied_plugin_paths = HashSet::new();
         for plugin_id in plugin_ids {
+            if self.plugins_to_unload_once_loaded.remove(&plugin_id) {
+                // Its pane closed while it loaded: nothing it waited for, a
+                // permission answer included, matters any more. Unloaded now,
+                // not once an answer comes, which may never.
+                self.plugin_ids_waiting_for_permission_request
+                    .remove(&plugin_id);
+                self.release_unanswerable_cli_pipes(plugin_id, &HashSet::new());
+                self.forget_pending_events(plugin_id);
+                self.loading_plugins
+                    .retain(|(p_id, _run_plugin)| p_id != &plugin_id);
+                self.clear_plugin_map_cache();
+                self.unload_plugin(plugin_id).non_fatal();
+                continue;
+            }
             if !done_receiving_permissions
                 && self
                     .plugin_ids_waiting_for_permission_request
@@ -1407,6 +2056,15 @@ impl WasmBridge {
             }
             self.plugin_ids_waiting_for_permission_request
                 .remove(&plugin_id);
+            if self
+                .cached_events_for_pending_plugins
+                .contains_key(&plugin_id)
+            {
+                // A load ending: only a plugin that was loading has a cache.
+                // A shared one never has, and its pipes aren't kept here.
+                let answering = self.clients_with_instance_of(plugin_id);
+                self.release_unanswerable_cli_pipes(plugin_id, &answering);
+            }
             self.apply_cached_events_and_resizes_for_plugin(plugin_id, shutdown_sender.clone())?;
             if let Some(run_plugin) = self.run_plugin_of_loading_plugin_id(plugin_id) {
                 applied_plugin_paths.insert(run_plugin.clone());
@@ -1416,7 +2074,7 @@ impl WasmBridge {
             self.clear_plugin_map_cache();
         }
         for run_plugin in applied_plugin_paths.drain() {
-            if self.pending_plugin_reloads.remove(&run_plugin) {
+            if self.take_queued_reload(&run_plugin) {
                 let _ = self.reload_plugin(&run_plugin);
             }
         }
@@ -1496,15 +2154,14 @@ impl WasmBridge {
                 }
             });
 
-            let mut pipes_to_unblock = self
+            let pipes_to_release = self
                 .pending_pipes
                 .unload_plugin_client(&plugin_id, &client_id);
-            for pipe_name in pipes_to_unblock.drain(..) {
-                let _ = self
-                    .senders
-                    .send_to_server(ServerInstruction::UnblockCliPipeInput(pipe_name))
-                    .context("failed to unblock input pipe");
-            }
+            self.send_pipe_releases(pipes_to_release);
+            let prompt_actions = self
+                .prompt_requests
+                .caller_instance_gone(plugin_id, client_id);
+            self.apply_prompt_actions(prompt_actions);
         }
         self.cached_plugin_map.clear();
     }
@@ -1639,6 +2296,57 @@ impl WasmBridge {
         )]));
     }
 
+    pub fn send_global_attention_to_plugin(
+        &mut self,
+        plugin_id: PluginId,
+        client_id: ClientId,
+        shutdown_sender: Sender<()>,
+    ) -> Result<()> {
+        let Some(global) = self.last_global_attention.clone() else {
+            return Ok(());
+        };
+        self.send_initial_state_to_plugin(
+            plugin_id,
+            client_id,
+            Event::GlobalAttentionUpdate(global),
+            shutdown_sender,
+        )
+    }
+
+    pub fn send_session_history_to_plugin(
+        &mut self,
+        plugin_id: PluginId,
+        client_id: ClientId,
+        shutdown_sender: Sender<()>,
+    ) -> Result<()> {
+        let Some(info) = self.session_history_infos.get(&client_id).cloned() else {
+            return Ok(());
+        };
+        self.send_initial_state_to_plugin(
+            plugin_id,
+            client_id,
+            Event::SessionHistoryUpdate(info),
+            shutdown_sender,
+        )
+    }
+
+    fn send_initial_state_to_plugin(
+        &mut self,
+        plugin_id: PluginId,
+        client_id: ClientId,
+        event: Event,
+        shutdown_sender: Sender<()>,
+    ) -> Result<()> {
+        if let Some(cached_events) = self.cached_events_for_pending_plugins.get_mut(&plugin_id) {
+            cached_events.insert(0, EventOrPipeMessage::Event(event, Some(client_id)));
+            return Ok(());
+        }
+        self.update_plugins(
+            vec![(Some(plugin_id), Some(client_id), event)],
+            shutdown_sender,
+        )
+    }
+
     fn send_keybinds_payload_to_plugin(
         &self,
         plugin_id: PluginId,
@@ -1653,7 +2361,11 @@ impl WasmBridge {
     }
 
     pub fn cleanup(&mut self) {
+        // The trace's flusher stops on its next tick, even where sending to
+        // this thread no longer fails, as in tests.
+        self.api_trace.set_active(false);
         self.loading_plugins.clear();
+        self.plugins_to_unload_once_loaded.clear();
 
         let plugin_ids = self.plugin_map.lock().unwrap().plugin_ids();
         for plugin_id in &plugin_ids {
@@ -1784,32 +2496,34 @@ impl WasmBridge {
         if let Some(events_or_pipe_messages) =
             self.cached_events_for_pending_plugins.remove(&plugin_id)
         {
-            let all_connected_clients: Vec<ClientId> = self
-                .connected_clients
-                .lock()
-                .unwrap()
-                .iter()
-                .copied()
-                .collect();
-            for client_id in &all_connected_clients {
+            let plugin_instances = self.plugin_map.lock().unwrap().all_plugin_ids();
+            for (instance_plugin_id, client_id) in plugin_instances {
+                if instance_plugin_id != plugin_id {
+                    continue;
+                }
                 if let Some((running_plugin, subscriptions)) = self
                     .plugin_map
                     .lock()
                     .unwrap()
-                    .get_running_plugin_and_subscriptions(plugin_id, *client_id)
+                    .get_running_plugin_and_subscriptions(plugin_id, client_id)
                 {
                     let subs = subscriptions.lock().unwrap().clone();
                     self.plugin_executor.execute_for_plugin(plugin_id, {
                         let running_plugin = running_plugin.clone();
-                        let client_id = *client_id;
                         let _s = shutdown_sender.clone();
                         let events_or_pipe_messages = events_or_pipe_messages.clone();
                         move |senders, _plugin_map, _connected_clients, _plugin_cache, _engine| {
                             let _s = _s; // guard to allow the task to complete before cleanup/shutdown
                             for event_or_pipe_message in events_or_pipe_messages {
                                 match event_or_pipe_message {
-                                    EventOrPipeMessage::Event(event) => {
-                                        match EventType::from_str(&event.to_string())
+                                    EventOrPipeMessage::Event(event, target_client_id) => {
+                                        if target_client_id
+                                            .map(|target| target != client_id)
+                                            .unwrap_or(false)
+                                        {
+                                            continue;
+                                        }
+                                        match subscription_event_type(&event)
                                             .with_context(err_context)
                                         {
                                             Ok(event_type) => {
@@ -1828,15 +2542,24 @@ impl WasmBridge {
                                                     senders.clone(),
                                                     &subs,
                                                 ) {
-                                                    Ok(()) => {
+                                                    Ok(true) => {
                                                         let _ = senders.send_to_screen(
                                                             ScreenInstruction::PluginBytes(
                                                                 plugin_render_assets,
                                                             ),
                                                         );
                                                     },
+                                                    Ok(false) => {},
                                                     Err(e) => {
                                                         log::error!("{}", e);
+                                                        let message = format!("{:?}", e)
+                                                            .replace("\n", "\n\r");
+                                                        handle_plugin_crash(
+                                                            plugin_id,
+                                                            message,
+                                                            senders.clone(),
+                                                            took_reported_panic(&running_plugin),
+                                                        );
                                                     },
                                                 }
                                             },
@@ -1845,7 +2568,16 @@ impl WasmBridge {
                                             },
                                         }
                                     },
-                                    EventOrPipeMessage::PipeMessage(pipe_message) => {
+                                    EventOrPipeMessage::PipeMessage(
+                                        pipe_message,
+                                        target_client_id,
+                                    ) => {
+                                        if target_client_id
+                                            .map(|target| target != client_id)
+                                            .unwrap_or(false)
+                                        {
+                                            continue;
+                                        }
                                         let mut running_plugin = running_plugin.lock().unwrap();
                                         let mut plugin_render_assets = vec![];
 
@@ -1875,6 +2607,7 @@ impl WasmBridge {
                                                     plugin_id,
                                                     stringified_error,
                                                     senders.clone(),
+                                                    took_reported_panic(&running_plugin),
                                                 );
                                             },
                                         }
@@ -1908,11 +2641,10 @@ impl WasmBridge {
         }
         Ok(())
     }
-    fn plugin_is_currently_being_loaded(&self, plugin_location: &RunPluginLocation) -> bool {
+    fn plugin_is_currently_being_loaded(&self, run_plugin: &RunPlugin) -> bool {
         self.loading_plugins
             .iter()
-            .find(|(_plugin_id, run_plugin)| &run_plugin.location == plugin_location)
-            .is_some()
+            .any(|(_plugin_id, loading)| same_plugin(loading, run_plugin))
     }
     fn plugin_id_of_loading_plugin(
         &self,
@@ -2004,11 +2736,29 @@ impl WasmBridge {
                 .send_to_screen(ScreenInstruction::StartPluginLoadingIndication(
                     *plugin_id,
                     loading_indication.clone(),
+                    None,
                 ));
             let _ = self
                 .senders
                 .send_to_background_jobs(BackgroundJob::AnimatePluginLoading(*plugin_id));
         }
+    }
+    fn start_plugin_loading_indication_for_client(
+        &self,
+        plugin_id: PluginId,
+        client_id: ClientId,
+        loading_indication: &LoadingIndication,
+    ) {
+        let _ = self
+            .senders
+            .send_to_screen(ScreenInstruction::StartPluginLoadingIndication(
+                plugin_id,
+                loading_indication.clone(),
+                Some(client_id),
+            ));
+        let _ = self
+            .senders
+            .send_to_background_jobs(BackgroundJob::AnimatePluginLoading(plugin_id));
     }
     pub fn post_messages_to_plugin_worker(
         &mut self,
@@ -2092,6 +2842,24 @@ impl WasmBridge {
             .store
             .data_mut()
             .set_permissions(HashSet::from_iter(permissions.clone()));
+        // A trace subscriber counts once it may read the trace, and stops
+        // counting if it may not. The recount waits until this plugin's lock
+        // is released.
+        {
+            let env = running_plugin.store.data();
+            let subscribed_to_trace = env
+                .subscriptions
+                .lock()
+                .map(|subscriptions| subscriptions.contains(&EventType::PluginApiTrace))
+                .unwrap_or(false);
+            if subscribed_to_trace {
+                env.api_trace
+                    .set_subscribed(env.trace_reader(), env.may_read_diagnostics());
+                let _ = self
+                    .senders
+                    .send_to_plugin(PluginInstruction::ApiTraceSubscriptionsChanged);
+            }
+        }
 
         if running_plugin.store.data().plugin.is_builtin() {
             return Ok(());
@@ -2153,6 +2921,7 @@ impl WasmBridge {
                     ) {
                         return vec![(loading_plugin_id, None)];
                     }
+                    let location = run_plugin.location.to_string();
                     match self.load_plugin(
                         &Some(run_plugin),
                         None,
@@ -2163,6 +2932,10 @@ impl WasmBridge {
                     ) {
                         Ok((plugin_id, client_id)) => {
                             let is_shared = self.shared_slot_owner.contains_key(&plugin_id);
+                            // Failed before any load began, as a built-in that
+                            // doesn't exist: its pane shows why, and the pipe
+                            // has no recipient, so it's released.
+                            let failed_outright = self.load_never_began(plugin_id);
                             let start_suppressed = false;
                             drop(self.senders.send_to_screen(ScreenInstruction::AddPlugin(
                                 Some(should_float),
@@ -2180,7 +2953,19 @@ impl WasmBridge {
                                 Some(client_id),
                                 None,
                             )));
-                            if is_shared {
+                            if failed_outright {
+                                if let Some(cli_client_id) =
+                                    cli_client_id.filter(|cli| *cli != client_id)
+                                {
+                                    let _ =
+                                        self.senders.send_to_server(ServerInstruction::LogError(
+                                            vec![format!("Failed to resolve plugin {location}")],
+                                            cli_client_id,
+                                            None,
+                                        ));
+                                }
+                                vec![]
+                            } else if is_shared {
                                 vec![(plugin_id, None)]
                             } else {
                                 vec![(plugin_id, Some(client_id))]
@@ -2215,13 +3000,13 @@ impl WasmBridge {
     pub fn update_cli_pipe_state(
         &mut self,
         pipe_state_changes: Vec<PluginRenderAsset>,
-    ) -> Vec<String> {
-        let mut pipe_names_to_unblock = vec![];
+    ) -> Vec<PipeRelease> {
+        let mut pipes_to_release = vec![];
         for pipe_state_change in pipe_state_changes {
             let client_id = pipe_state_change.client_id;
             let plugin_id = pipe_state_change.plugin_id;
             for (cli_pipe_name, pipe_state_change) in pipe_state_change.cli_pipes {
-                pipe_names_to_unblock.append(&mut self.pending_pipes.update_pipe_state_change(
+                pipes_to_release.append(&mut self.pending_pipes.update_pipe_state_change(
                     &cli_pipe_name,
                     pipe_state_change,
                     &plugin_id,
@@ -2229,14 +3014,219 @@ impl WasmBridge {
                 ));
             }
         }
-        let pipe_names_to_unblock =
-            pipe_names_to_unblock
-                .into_iter()
-                .fold(HashSet::new(), |mut acc, p| {
-                    acc.insert(p);
-                    acc
-                });
-        pipe_names_to_unblock.into_iter().collect()
+        let mut seen = HashSet::new();
+        pipes_to_release.retain(|release| seen.insert(release.clone()));
+        pipes_to_release
+    }
+    pub fn set_cli_pipe_exit_code(&mut self, pipe_id: &str, exit_code: i32, plugin_id: PluginId) {
+        self.pending_pipes
+            .set_exit_code(pipe_id, exit_code, plugin_id);
+    }
+    pub fn cli_pipe_is_finished(&self, pipe_id: &str) -> bool {
+        self.pending_pipes.is_finished(pipe_id)
+    }
+    pub fn cli_pipe_is_pending(&self, pipe_id: &str) -> bool {
+        self.pending_pipes.is_pending(pipe_id)
+    }
+    fn send_pipe_releases(&self, releases: Vec<PipeRelease>) {
+        for release in releases {
+            let _ = self
+                .senders
+                .send_to_server(ServerInstruction::UnblockCliPipeInput(
+                    release.pipe_id,
+                    release.exit_code,
+                ))
+                .context("failed to unblock input pipe");
+        }
+    }
+    pub fn route_pipe_popup_message(
+        &mut self,
+        pipe_id: &str,
+        pipe_message: PipeMessage,
+    ) -> PipePopupRoute {
+        match self.pipe_popups.get_mut(pipe_id) {
+            Some(PipePopup::Opening { queued, .. }) => {
+                queued.push(pipe_message);
+                PipePopupRoute::Queued
+            },
+            Some(PipePopup::Open {
+                plugin_id,
+                client_id,
+                caller_args,
+            }) => {
+                let mut pipe_message = pipe_message;
+                pipe_message.args.extend(caller_args.clone());
+                PipePopupRoute::Deliver(*plugin_id, *client_id, pipe_message)
+            },
+            None => PipePopupRoute::New(pipe_message),
+        }
+    }
+    pub fn start_pipe_popup(
+        &mut self,
+        pipe_id: &str,
+        pipe_message: PipeMessage,
+        cli_client_id: ClientId,
+    ) {
+        self.pipe_popups.insert(
+            pipe_id.to_owned(),
+            PipePopup::Opening {
+                queued: vec![pipe_message],
+                cli_client_id,
+            },
+        );
+    }
+    pub fn attach_pipe_popup(
+        &mut self,
+        pipe_id: &str,
+        plugin_id: PluginId,
+        client_id: ClientId,
+        caller_args: BTreeMap<String, String>,
+    ) -> Vec<(Option<PluginId>, Option<ClientId>, PipeMessage)> {
+        let queued = match self.pipe_popups.remove(pipe_id) {
+            Some(PipePopup::Opening { queued, .. }) => queued,
+            _ => vec![],
+        };
+        self.pipe_popups.insert(
+            pipe_id.to_owned(),
+            PipePopup::Open {
+                plugin_id,
+                client_id,
+                caller_args: caller_args.clone(),
+            },
+        );
+        self.pending_pipes
+            .set_exit_code(pipe_id, PIPE_POPUP_CLOSED_EXIT_CODE, plugin_id);
+        queued
+            .into_iter()
+            .map(|mut pipe_message| {
+                pipe_message.args.extend(caller_args.clone());
+                (Some(plugin_id), Some(client_id), pipe_message)
+            })
+            .collect()
+    }
+    pub fn fail_pipe_popup(&mut self, pipe_id: &str, error: String) {
+        let cli_client_id = match self.pipe_popups.remove(pipe_id) {
+            Some(PipePopup::Opening { cli_client_id, .. }) => Some(cli_client_id),
+            _ => None,
+        };
+        if let Some(cli_client_id) = cli_client_id {
+            let _ = self.senders.send_to_server(ServerInstruction::LogError(
+                vec![error],
+                cli_client_id,
+                None,
+            ));
+        }
+        let release = self
+            .pending_pipes
+            .release_with_code(pipe_id, PIPE_POPUP_ERROR_EXIT_CODE);
+        self.send_pipe_releases(vec![release]);
+    }
+    pub fn start_prompt_popup(
+        &mut self,
+        caller: PromptCaller,
+        pipe_message: PipeMessage,
+        is_notice: bool,
+    ) {
+        self.prompt_requests.start(caller, pipe_message, is_notice);
+    }
+    pub fn attach_prompt_popup(
+        &mut self,
+        caller: PromptCaller,
+        plugin_id: PluginId,
+        client_id: ClientId,
+        caller_args: BTreeMap<String, String>,
+    ) -> Vec<(Option<PluginId>, Option<ClientId>, PipeMessage)> {
+        let actions = self
+            .prompt_requests
+            .attach(caller, plugin_id, client_id, caller_args);
+        self.apply_prompt_actions(actions)
+    }
+    pub fn withdraw_prompt(&mut self, caller: PromptCaller) {
+        let actions = self.prompt_requests.withdraw(caller);
+        self.apply_prompt_actions(actions);
+    }
+    pub fn fail_prompt_popup(&mut self, caller: PromptCaller, error: String) {
+        let actions = self.prompt_requests.fail(caller, error);
+        self.apply_prompt_actions(actions);
+    }
+    pub fn prompt_replied(
+        &mut self,
+        prompt_plugin_id: PluginId,
+        request_id: u64,
+        result: PromptResult,
+    ) {
+        let actions = self
+            .prompt_requests
+            .reply(prompt_plugin_id, request_id, result);
+        self.apply_prompt_actions(actions);
+    }
+    fn apply_prompt_actions(
+        &mut self,
+        actions: Vec<PromptAction>,
+    ) -> Vec<(Option<PluginId>, Option<ClientId>, PipeMessage)> {
+        let mut pipe_messages = vec![];
+        for action in actions {
+            match action {
+                PromptAction::Deliver(caller, result) if caller.is_close_dialogue() => {
+                    let _ = self
+                        .senders
+                        .send_to_screen(ScreenInstruction::CloseDialogueAnswer {
+                            client_id: caller.client_id,
+                            request_id: caller.request_id,
+                            result,
+                        });
+                },
+                PromptAction::Deliver(caller, result) => {
+                    let _ = self.senders.send_to_plugin(PluginInstruction::Update(vec![
+                        caller.result_event(result)
+                    ]));
+                },
+                PromptAction::Send(plugin_id, client_id, pipe_message) => {
+                    pipe_messages.push((Some(plugin_id), Some(client_id), pipe_message));
+                },
+                PromptAction::Close(plugin_id) => {
+                    let _ = self.senders.send_to_screen(ScreenInstruction::ClosePane(
+                        PaneId::Plugin(plugin_id),
+                        None,
+                        None,
+                        None,
+                    ));
+                    let _ = self
+                        .senders
+                        .send_to_plugin(PluginInstruction::Unload(plugin_id));
+                },
+            }
+        }
+        pipe_messages
+    }
+    pub fn popup_became_pane(&mut self, plugin_id: PluginId) {
+        self.forget_pipe_popups_of_plugin(plugin_id);
+        let running_plugins: Vec<Arc<Mutex<RunningPlugin>>> = self
+            .plugin_map
+            .lock()
+            .unwrap()
+            .running_plugins()
+            .into_iter()
+            .filter(|(id, _, _)| *id == plugin_id)
+            .map(|(_, _, running_plugin)| running_plugin)
+            .collect();
+        for running_plugin in running_plugins {
+            running_plugin
+                .lock()
+                .unwrap()
+                .store
+                .data_mut()
+                .pending_popup_size = None;
+        }
+    }
+    fn forget_pipe_popups_of_plugin(&mut self, plugin_id: PluginId) {
+        self.pipe_popups.retain(|_, pipe_popup| match pipe_popup {
+            PipePopup::Open {
+                plugin_id: popup_plugin_id,
+                ..
+            } => *popup_plugin_id != plugin_id,
+            PipePopup::Opening { .. } => true,
+        });
     }
     fn message_is_directed_at_plugin(
         message_pid: Option<PluginId>,
@@ -2279,15 +3269,75 @@ impl WasmBridge {
             )]));
         }
     }
-    pub fn state_update_for_plugin(&self, plugin_id: PluginId) {
+    pub fn update_available_keybind_presets(
+        &mut self,
+        presets: Vec<KeybindPresetInfo>,
+        errors: Vec<KeybindPresetWithError>,
+    ) {
+        if self.available_keybind_presets != presets
+            || self.available_keybind_preset_errors != errors
+        {
+            self.available_keybind_presets = presets.clone();
+            self.available_keybind_preset_errors = errors.clone();
+            let _ = self.senders.send_to_plugin(PluginInstruction::Update(vec![(
+                None,
+                None,
+                Event::AvailableKeybindPresets(presets, errors),
+            )]));
+        }
+    }
+    pub fn register_settings_entry(
+        &mut self,
+        plugin_id: PluginId,
+        plugin_identity: PluginIdentity,
+        title: &str,
+    ) {
+        if self
+            .settings_entries
+            .register(plugin_id, plugin_identity, title)
+        {
+            self.broadcast_settings_entries();
+        }
+    }
+    pub fn unregister_settings_entry(&mut self, plugin_id: PluginId) {
+        self.settings_entries_changed(|entries| entries.unregister(plugin_id));
+    }
+    fn settings_entries_changed(&mut self, change: impl FnOnce(&mut SettingsEntries) -> bool) {
+        if change(&mut self.settings_entries) {
+            self.broadcast_settings_entries();
+        }
+    }
+    fn broadcast_settings_entries(&self) {
         let _ = self.senders.send_to_plugin(PluginInstruction::Update(vec![(
-            Some(plugin_id),
             None,
-            Event::AvailableLayoutInfo(
-                self.available_layouts.clone(),
-                self.available_layout_errors.clone(),
-            ),
+            None,
+            Event::PluginSettingsEntries(self.settings_entries.entries()),
         )]));
+    }
+    pub fn state_update_for_plugin(&self, plugin_id: PluginId) {
+        let _ = self.senders.send_to_plugin(PluginInstruction::Update(vec![
+            (
+                Some(plugin_id),
+                None,
+                Event::AvailableLayoutInfo(
+                    self.available_layouts.clone(),
+                    self.available_layout_errors.clone(),
+                ),
+            ),
+            (
+                Some(plugin_id),
+                None,
+                Event::AvailableKeybindPresets(
+                    self.available_keybind_presets.clone(),
+                    self.available_keybind_preset_errors.clone(),
+                ),
+            ),
+            (
+                Some(plugin_id),
+                None,
+                Event::PluginSettingsEntries(self.settings_entries.entries()),
+            ),
+        ]));
     }
     pub fn shared_instance_ids(&self) -> Vec<PluginId> {
         self.shared_instances.keys().copied().collect()
@@ -2394,6 +3444,11 @@ impl WasmBridge {
                     .unwrap()
                     .shared_running_plugin(instance_id)
                     .is_some();
+                let instance_is_in_blocking_call = self
+                    .plugin_map
+                    .lock()
+                    .unwrap()
+                    .shared_instance_in_blocking_call(instance_id);
                 let (slot_added_sender, slot_added_receiver) = std::sync::mpsc::channel();
                 self.plugin_executor.execute_for_plugin(
                     instance_id,
@@ -2408,7 +3463,7 @@ impl WasmBridge {
                         );
                     },
                 );
-                if instance_is_running {
+                if instance_is_running && !instance_is_in_blocking_call {
                     let _ = slot_added_receiver
                         .recv_timeout(std::time::Duration::from_millis(SLOT_ADDED_WAIT_MS));
                 }
@@ -2505,18 +3560,18 @@ impl WasmBridge {
             if let Some(info) = self.shared_instances.remove(&instance_id) {
                 self.shared_keys.remove(&info.key);
             }
+            self.plugin_errors.forget(instance_id);
             self.plugin_executor.execute_plugin_unload(
                 instance_id,
                 move |senders, plugin_map, _connected_clients, _plugin_cache, _engine| {
                     remove_slot_job(senders, plugin_map, instance_id, slot_id, true);
                 },
             );
-            let mut pipes_to_unblock = self.pending_pipes.unload_plugin(&instance_id);
-            for pipe_name in pipes_to_unblock.drain(..) {
-                let _ = self
-                    .senders
-                    .send_to_server(ServerInstruction::UnblockCliPipeInput(pipe_name));
-            }
+            let pipes_to_release = self.pending_pipes.unload_plugin(&instance_id);
+            self.send_pipe_releases(pipes_to_release);
+            let prompt_actions = self.prompt_requests.plugin_unloaded(instance_id);
+            self.apply_prompt_actions(prompt_actions);
+            self.settings_entries_changed(|entries| entries.plugin_unloaded(instance_id));
         } else {
             self.plugin_executor.execute_for_plugin(
                 instance_id,
@@ -2555,11 +3610,20 @@ impl WasmBridge {
         }
     }
     fn reload_shared_instance(&mut self, instance_id: PluginId) {
+        if !self.shared_instances.contains_key(&instance_id) {
+            return;
+        }
+        self.unregister_settings_entry(instance_id);
         let Some(info) = self.shared_instances.get(&instance_id) else {
             return;
         };
         let slot_ids: Vec<PluginId> = info.slots.iter().copied().collect();
         let mut loading_context = info.loading_context.clone();
+        for slot_id in &slot_ids {
+            let _ = self
+                .senders
+                .send_to_screen(ScreenInstruction::ClearLiveViewsOfPlugin(*slot_id));
+        }
         if let Some(first_client_id) = self.get_first_client_id() {
             loading_context.client_id = first_client_id;
         }
@@ -2947,6 +4011,12 @@ impl WasmBridge {
     }
 }
 
+/// The same plugin, as reloads and pipes find one: its location and
+/// configuration.
+fn same_plugin(a: &RunPlugin, b: &RunPlugin) -> bool {
+    a.location == b.location && a.configuration == b.configuration
+}
+
 pub fn handle_plugin_successful_loading(
     senders: &ThreadSenders,
     plugin_id: PluginId,
@@ -2962,10 +4032,18 @@ pub fn handle_plugin_loading_failure(
     senders: &ThreadSenders,
     plugin_id: PluginId,
     loading_indication: &mut LoadingIndication,
-    error: impl std::fmt::Debug,
+    error: impl super::error_log::LoadFailure,
     client_id: Option<ClientId>,
 ) {
     log::error!("{:?}", error);
+    super::error_log::report(
+        senders,
+        plugin_id,
+        zellij_utils::diagnostics::PluginErrorKind::LoadFailed,
+        None,
+        None,
+        super::error_log::Message::new(&error.redacted_reason(), &format!("{:?}", error)),
+    );
     let _ = senders.send_to_background_jobs(BackgroundJob::StopPluginLoadingAnimation(plugin_id));
     loading_indication.indicate_loading_error(format!("{:?}", error));
     let _ = senders.send_to_screen(ScreenInstruction::UpdatePluginLoadingStage(
@@ -3008,6 +4086,7 @@ pub fn check_event_permission(
         | Event::CwdChanged(..)
         | Event::CommandChanged(..)
         | Event::AvailableLayoutInfo(..)
+        | Event::AvailableKeybindPresets(..)
         | Event::PluginConfigurationChanged(..)
         | Event::HighlightClicked { .. }
         | Event::SoftKeyboardVisibilityChanged(..)
@@ -3015,10 +4094,31 @@ pub fn check_event_permission(
         | Event::ActivePaneScroll(..)
         | Event::NestedSessionModeUpdate { .. }
         | Event::NestedSessionEnded { .. }
+        | Event::ContextMenu(..)
+        | Event::SessionSuggestions(..)
+        | Event::SessionCountsUpdate(..)
+        | Event::FolderSessionsUpdate(..)
+        | Event::TerminalCommandSubmitted
+        | Event::SavedSessionPreview(..)
+        | Event::PaneAttentionChanged(..)
+        | Event::PromptShown(..)
+        | Event::CommandStarted(..)
+        | Event::CommandFinished(..)
+        | Event::GlobalAttentionUpdate(..)
+        | Event::SessionHistoryUpdate(..)
+        | Event::DesktopIntegration(..)
+        | Event::PluginSettingsEntries(..)
         | Event::InputReceived => PermissionType::ReadApplicationState,
+        Event::SessionPreview(..) => PermissionType::ReadPaneContents,
+        Event::ConfigChangesDropped(..) | Event::ConfigFileChangedSinceRead => {
+            PermissionType::Reconfigure
+        },
         Event::WebServerStatus(..) => PermissionType::StartWebServer,
         Event::PaneRenderReport(..) => PermissionType::ReadPaneContents,
+        Event::LiveViewStateChanged { .. } => PermissionType::ReadPaneContents,
         Event::UserAction(..) => PermissionType::InterceptInput,
+        Event::RemoteConnectionsUpdate(..) => PermissionType::ManageRemoteConnections,
+        Event::Diagnostics(..) | Event::PluginApiTrace(..) => PermissionType::ReadDiagnostics,
         _ => return (PermissionStatus::Granted, None),
     };
 
@@ -3031,6 +4131,132 @@ pub fn check_event_permission(
     (PermissionStatus::Denied, Some(permission))
 }
 
+fn can_read_command_text(plugin_env: &PluginEnv) -> bool {
+    if plugin_env.plugin.is_builtin() {
+        return true;
+    }
+    plugin_env
+        .permissions
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|permissions| permissions.contains(&PermissionType::ReadPaneContents))
+        .unwrap_or(false)
+}
+
+fn redact_pane_info(pane_info: &mut zellij_utils::data::PaneInfo) {
+    pane_info.attention = std::mem::take(&mut pane_info.attention).without_command_text();
+    pane_info.command_state = std::mem::take(&mut pane_info.command_state).without_command_text();
+}
+
+pub fn redact_event_for_plugin(plugin_env: &PluginEnv, event: &mut Event) {
+    if can_read_command_text(plugin_env) {
+        return;
+    }
+    match event {
+        Event::PaneUpdate(manifest) => {
+            for pane_infos in manifest.panes.values_mut() {
+                for pane_info in pane_infos.iter_mut() {
+                    redact_pane_info(pane_info);
+                }
+            }
+        },
+        Event::PaneAttentionChanged(_, attention) => {
+            *attention = std::mem::take(attention).without_command_text();
+        },
+        Event::CommandStarted(_, command) => {
+            *command = None;
+        },
+        Event::CommandFinished(_, outcome) => {
+            outcome.command = None;
+        },
+        Event::GlobalAttentionUpdate(global) => {
+            *global = std::mem::take(global).without_command_text();
+        },
+        Event::SessionUpdate(sessions, _) => {
+            for session in sessions.iter_mut() {
+                for pane_infos in session.panes.panes.values_mut() {
+                    for pane_info in pane_infos.iter_mut() {
+                        redact_pane_info(pane_info);
+                    }
+                }
+            }
+        },
+        Event::SavedSessionPreview(preview) => {
+            for tab in preview.tabs.iter_mut() {
+                for pane in tab.panes.iter_mut() {
+                    pane.contents = None;
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+pub(crate) fn apply_pending_popup_size(running_plugin: &mut RunningPlugin) -> bool {
+    let Some((columns, rows)) = running_plugin.store.data_mut().pending_popup_size.take() else {
+        return false;
+    };
+    let changed = running_plugin.rows != rows || running_plugin.columns != columns;
+    running_plugin.rows = rows;
+    running_plugin.columns = columns;
+    changed
+}
+
+/// `event` as a plugin reads it, or `None` for an action it has no form
+/// for, such as the command line's `dump-diagnostics`: plugins watching
+/// actions don't hear of those. Converted on delivery, so a session without
+/// such a plugin never pays for it.
+pub(crate) fn event_for_plugin(
+    event: Event,
+    keybinds: Option<&zellij_utils::data::KeybindsVec>,
+) -> std::result::Result<Option<ProtobufEvent>, &'static str> {
+    let is_action = matches!(event, Event::UserAction(..));
+    match event_to_protobuf_with_keybinds(event, keybinds) {
+        Ok(protobuf_event) => Ok(Some(protobuf_event)),
+        Err(_) if is_action => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether `event` holds diagnostics made while `redact_diagnostics` was
+/// off, now that it's on: it waited past the change, in an executor's queue
+/// or a loading plugin's cache. It's dropped before the plugin gets it, and
+/// a trace batch counts as missed for `reader`, so its next batch says so.
+pub(crate) fn drops_stale_diagnostics(
+    event: &Event,
+    api_trace: &super::api_trace::ApiTrace,
+    reader: super::api_trace::Reader,
+) -> bool {
+    if !api_trace.redacts() {
+        return false;
+    }
+    match event {
+        Event::Diagnostics(report) => !report.redacted,
+        Event::PluginApiTrace(batch) if !batch.redacted => {
+            api_trace.miss(reader, batch);
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Whether a plugin still loading keeps `event`, to get it once loaded. Not
+/// the trace: it's live, so a plugin that wasn't running misses its batches
+/// rather than getting them all replayed. Not an action no plugin can read:
+/// it would only be skipped then. Telling takes converting the action, paid
+/// only while plugins load.
+pub(crate) fn kept_for_replay(event: &Event) -> bool {
+    match event {
+        Event::PluginApiTrace(..) => false,
+        Event::UserAction(..) => !matches!(event_for_plugin(event.clone(), None), Ok(None)),
+        _ => true,
+    }
+}
+
+/// Returns whether the plugin got the event: not when it can't read it,
+/// such as an action with no plugin form, or lacks the permission it
+/// needs. Then there's nothing for the screen.
 pub fn apply_event_to_plugin(
     plugin_id: PluginId,
     client_id: ClientId,
@@ -3039,15 +4265,31 @@ pub fn apply_event_to_plugin(
     plugin_render_assets: &mut Vec<PluginRenderAsset>,
     senders: ThreadSenders,
     plugin_subscriptions: &HashSet<EventType>,
-) -> Result<()> {
-    let instance = &running_plugin.instance;
-    let rows = running_plugin.rows;
-    let columns = running_plugin.columns;
+) -> Result<bool> {
+    let instance = running_plugin.instance.clone();
+    let mut delivered = false;
 
     let err_context = || format!("Failed to apply event to plugin {plugin_id}");
+    // While the API trace runs, it tallies the events each plugin receives
+    // and the time they cost it.
+    let counter = {
+        let api_trace = &running_plugin.store.data().api_trace;
+        api_trace
+            .counts_events_of(running_plugin.store.data().plugin_id)
+            .then(|| api_trace.clone())
+    };
+    if drops_stale_diagnostics(
+        event,
+        &running_plugin.store.data().api_trace,
+        (plugin_id, Some(client_id)),
+    ) {
+        return Ok(false);
+    }
+    let event_type = EventType::from(event);
     match check_event_permission(running_plugin.store.data(), event) {
         (PermissionStatus::Granted, _) => {
             let mut event = event.clone();
+            redact_event_for_plugin(running_plugin.store.data(), &mut event);
             let mut keybinds = None;
             if let Event::ModeUpdate(mode_info) = &mut event {
                 mode_info.keybinds = vec![];
@@ -3059,7 +4301,20 @@ pub fn apply_event_to_plugin(
                 }
             }
             let is_permission_request_result = matches!(event, Event::PermissionRequestResult(..));
-            let protobuf_event = event_to_protobuf_with_keybinds(event, keybinds.as_deref());
+            let protobuf_event = match event_for_plugin(event, keybinds.as_deref()) {
+                Ok(Some(protobuf_event)) => Ok(protobuf_event),
+                Ok(None) => return Ok(false),
+                Err(error) => Err(error),
+            };
+            let protobuf_event = match protobuf_event {
+                Ok(protobuf_event) if running_plugin.built_against_0_45 => {
+                    match released_contract::event_for_0_45_plugin(protobuf_event) {
+                        Some(protobuf_event) => Ok(protobuf_event),
+                        None => return Ok(false),
+                    }
+                },
+                other => other,
+            };
             match protobuf_event {
                 Ok(protobuf_event) => {
                     let update = instance
@@ -3067,16 +4322,31 @@ pub fn apply_event_to_plugin(
                         .with_context(err_context)?;
                     wasi_write_object(running_plugin.store.data(), &protobuf_event.encode_to_vec())
                         .with_context(err_context)?;
+                    let traced_update = counter
+                        .as_ref()
+                        .map(|counter| counter.start_call(plugin_id, CallKind::Update));
                     let should_render = update
                         .call(&mut running_plugin.store, ())
                         .with_context(err_context)?;
+                    delivered = true;
+                    if let Some(call) = traced_update {
+                        call.delivered(event_type);
+                    }
                     let mut should_render = should_render == 1;
                     if is_permission_request_result {
                         // we always render in this case, otherwise the request permission screen stays on
                         // screen
                         should_render = true;
                     }
+                    if apply_pending_popup_size(running_plugin) {
+                        should_render = true;
+                    }
+                    let rows = running_plugin.rows;
+                    let columns = running_plugin.columns;
                     if rows > 0 && columns > 0 && should_render {
+                        let traced_render = counter
+                            .as_ref()
+                            .map(|counter| counter.start_call(plugin_id, CallKind::Render));
                         let rendered_bytes = instance
                             .get_typed_func::<(i32, i32), ()>(&mut running_plugin.store, "render")
                             .and_then(|render| {
@@ -3089,6 +4359,9 @@ pub fn apply_event_to_plugin(
                                     .map_err(|e| anyhow!(e))
                             })
                             .with_context(err_context)?;
+                        if let Some(call) = traced_render {
+                            call.rendered();
+                        }
                         let pipes_to_block_or_unblock =
                             pipes_to_block_or_unblock(running_plugin, None);
                         let plugin_render_asset = PluginRenderAsset::new(
@@ -3096,7 +4369,8 @@ pub fn apply_event_to_plugin(
                             client_id,
                             rendered_bytes.as_bytes().to_vec(),
                         )
-                        .with_pipes(pipes_to_block_or_unblock);
+                        .with_pipes(pipes_to_block_or_unblock)
+                        .rendered_at(rows, columns);
                         plugin_render_assets.push(plugin_render_asset);
                     } else {
                         // This is a bit of a hack to get around the fact that plugins are allowed not to
@@ -3129,16 +4403,50 @@ pub fn apply_event_to_plugin(
             );
         },
     }
-    Ok(())
+    Ok(delivered)
 }
 
-pub fn handle_plugin_crash(plugin_id: PluginId, message: String, senders: ThreadSenders) {
+/// A crash, from the error the plugin's call ended in: shown in its pane,
+/// and recorded in its error log unless `panic_reported`, when the panic
+/// that caused it was.
+pub fn handle_plugin_crash(
+    plugin_id: PluginId,
+    message: String,
+    senders: ThreadSenders,
+    panic_reported: bool,
+) {
+    if !panic_reported {
+        super::error_log::report(
+            &senders,
+            plugin_id,
+            zellij_utils::diagnostics::PluginErrorKind::Crashed,
+            None,
+            None,
+            super::error_log::crash_message(&message),
+        );
+    }
+    show_plugin_crash(plugin_id, message, &senders);
+}
+
+/// Whether the plugin's panic hook reported a panic during the call that
+/// just ended: then the call's trap is that panic. Taking it clears it.
+pub fn took_reported_panic(running_plugin: &RunningPlugin) -> bool {
+    running_plugin
+        .store
+        .data()
+        .panic_reported
+        .swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Shows a crash in the plugin's pane, without recording it.
+pub fn show_plugin_crash(plugin_id: PluginId, message: String, senders: &ThreadSenders) {
     let mut loading_indication = LoadingIndication::new("Panic!".to_owned());
     loading_indication.indicate_loading_error(message);
     let _ = senders.send_to_screen(ScreenInstruction::UpdatePluginLoadingStage(
         plugin_id,
         loading_indication,
     ));
+    let _ = senders.send_to_plugin(PluginInstruction::UnregisterSettingsEntry(plugin_id));
 }
 
 pub fn apply_before_close_event_to_plugin(
@@ -3196,3 +4504,23 @@ fn change_host_dir_of_running_plugin(
     plugin_env.plugin_cwd = new_host_dir.clone();
     Ok(())
 }
+
+pub(crate) fn is_hover(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Mouse(zellij_utils::data::Mouse::Hover(..))
+            | Event::MouseWithModifiers(zellij_utils::data::Mouse::Hover(..), _)
+    )
+}
+
+#[cfg(test)]
+#[path = "unit/hover_merge_tests.rs"]
+mod hover_merge_tests;
+
+#[cfg(test)]
+#[path = "unit/startup_tests.rs"]
+mod startup_tests;
+
+#[cfg(test)]
+#[path = "unit/load_state_tests.rs"]
+mod load_state_tests;
