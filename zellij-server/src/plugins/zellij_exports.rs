@@ -1,14 +1,15 @@
 use super::PluginInstruction;
 use crate::background_jobs::BackgroundJob;
+use crate::diagnostics::DiagnosticsReplyTo;
 use crate::global_async_runtime::get_tokio_runtime;
 use crate::plugins::plugin_map::PluginEnv;
-use crate::plugins::wasm_bridge::handle_plugin_crash;
-use crate::plugins::PluginId;
+use crate::plugins::wasm_bridge::show_plugin_crash;
+use crate::plugins::{PluginId, PromptCaller};
 use crate::pty::{ClientTabIndexOrPaneId, PtyInstruction};
 use crate::route::{route_action, wait_for_action_completion, NotificationEnd};
+use crate::session_suggestions::SessionSuggestionsJob;
 use crate::ClientId;
 use crate::ServerInstruction;
-use log::warn;
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, HashSet},
@@ -21,19 +22,19 @@ use std::{
 };
 use tokio::sync::oneshot;
 use wasmi::{Caller, Linker};
-use zellij_utils::consts::ipc_connect;
 use zellij_utils::data::{
     BorderStyleOverride, BreakPanesToNewTabResponse, BreakPanesToTabWithIdResponse,
-    BreakPanesToTabWithIndexResponse, CommandType, ConnectToSession, DeleteAllDeadSessionsResponse,
-    DeleteDeadSessionResponse, DeleteLayoutResponse, EditLayoutResponse, Event,
-    FloatingPaneCoordinates, FocusOrCreateTabResponse, GetFocusedPaneInfoResponse,
-    GetPaneCwdResponse, GetPanePidResponse, GetPaneRunningCommandResponse, HttpVerb,
-    KeyWithModifier, KillSessionsResponse, LayoutInfo, LayoutMetadata, LayoutParsingError,
-    MessageToPlugin, NewPanePlacement, NewTabResponse, NewTabUnfocusedResponse,
-    NewTiledPaneInTabResponse, OpenCommandPaneBackgroundResponse,
-    OpenCommandPaneFloatingNearPluginResponse, OpenCommandPaneFloatingResponse,
-    OpenCommandPaneInPlaceOfPaneIdResponse, OpenCommandPaneInPlaceOfPluginResponse,
-    OpenCommandPaneInPlaceResponse, OpenCommandPaneNearPluginResponse, OpenCommandPaneResponse,
+    BreakPanesToTabWithIndexResponse, CommandType, ConfigSnapshot, ConnectToSession,
+    ContextMenuTarget, DeleteAllDeadSessionsResponse, DeleteDeadSessionResponse,
+    DeleteLayoutResponse, EditLayoutResponse, Event, FloatingPaneCoordinates,
+    FocusOrCreateTabResponse, GetFocusedPaneInfoResponse, GetPaneCwdResponse, GetPanePidResponse,
+    GetPaneRunningCommandResponse, HttpVerb, KeyWithModifier, KillSessionsResponse, LayoutInfo,
+    LayoutMetadata, LayoutParsingError, MessageToPlugin, MouseTrigger, NewPanePlacement,
+    NewTabResponse, NewTabUnfocusedResponse, NewTiledPaneInTabResponse,
+    OpenCommandPaneBackgroundResponse, OpenCommandPaneFloatingNearPluginResponse,
+    OpenCommandPaneFloatingResponse, OpenCommandPaneInPlaceOfPaneIdResponse,
+    OpenCommandPaneInPlaceOfPluginResponse, OpenCommandPaneInPlaceResponse,
+    OpenCommandPaneNearPluginResponse, OpenCommandPaneResponse,
     OpenEditPaneInPlaceOfPaneIdResponse, OpenFileFloatingNearPluginResponse,
     OpenFileFloatingResponse, OpenFileInPlaceOfPluginResponse, OpenFileInPlaceResponse,
     OpenFileNearPluginResponse, OpenFileResponse, OpenPaneInNewTabResponse,
@@ -41,12 +42,14 @@ use zellij_utils::data::{
     OpenTerminalFloatingResponse, OpenTerminalInPlaceOfPluginResponse, OpenTerminalInPlaceResponse,
     OpenTerminalNearPluginResponse, OpenTerminalPaneInPlaceOfPaneIdResponse, OpenTerminalResponse,
     OriginatingPlugin, PaneFrameStyle, PaneScrollbackResponse, PermissionStatus, PermissionType,
-    PluginPermission, RegexHighlight, RenameLayoutResponse, SaveLayoutResponse, TabMetadata,
+    PluginPermission, PopupOptions, RegexHighlight, RenameLayoutResponse, SaveLayoutResponse,
+    SettingKey, TabMetadata,
 };
+use zellij_utils::diagnostics::DiagnosticsRequest;
 use zellij_utils::home::default_layout_dir;
 use zellij_utils::input::permission::PermissionCache;
-use zellij_utils::ipc::{ClientToServerMsg, IpcSenderWithContext};
 use zellij_utils::sessions::generate_random_name as generate_random_name_impl;
+use zellij_utils::sessions::validate_session_folder_name;
 #[cfg(feature = "web_server_capability")]
 use zellij_utils::web_authentication_tokens::{
     create_token, list_tokens, rename_token, revoke_all_tokens, revoke_token,
@@ -70,7 +73,7 @@ use zellij_utils::{
         actions::Action,
         command::{OpenFilePayload, RunCommand, RunCommandAction, TerminalAction},
         config::ConfigError,
-        layout::{Layout, RunPluginOrAlias, TabLayoutInfo},
+        layout::{Layout, RunPluginLocation, RunPluginOrAlias, TabLayoutInfo},
     },
     plugin_api::{
         event::{
@@ -82,18 +85,18 @@ use zellij_utils::{
             dump_layout_response, dump_session_layout_response, hide_floating_panes_response,
             parse_layout_response, save_session_response, show_floating_panes_response,
             ProtobufBreakPanesToNewTabResponse, ProtobufBreakPanesToTabWithIdResponse,
-            ProtobufBreakPanesToTabWithIndexResponse, ProtobufDeleteAllDeadSessionsResponse,
-            ProtobufDeleteDeadSessionResponse, ProtobufDeleteLayoutResponse,
-            ProtobufDumpLayoutResponse, ProtobufDumpSessionLayoutResponse,
-            ProtobufEditLayoutResponse, ProtobufFocusOrCreateTabResponse,
-            ProtobufGenerateRandomNameResponse, ProtobufGetFocusedPaneInfoResponse,
-            ProtobufGetLayoutDirResponse, ProtobufGetPaneCwdResponse, ProtobufGetPaneInfoResponse,
-            ProtobufGetPanePidResponse, ProtobufGetPaneRunningCommandResponse,
-            ProtobufGetSessionEnvironmentVariablesResponse, ProtobufGetSessionListResponse,
-            ProtobufGetTabInfoResponse, ProtobufHideFloatingPanesResponse,
-            ProtobufKillSessionsResponse, ProtobufNewTabResponse, ProtobufNewTabUnfocusedResponse,
-            ProtobufNewTabsResponse, ProtobufNewTiledPaneInTabResponse,
-            ProtobufOpenCommandPaneBackgroundResponse,
+            ProtobufBreakPanesToTabWithIndexResponse, ProtobufCopyKeybindPresetResponse,
+            ProtobufDeleteAllDeadSessionsResponse, ProtobufDeleteDeadSessionResponse,
+            ProtobufDeleteLayoutResponse, ProtobufDumpLayoutResponse,
+            ProtobufDumpSessionLayoutResponse, ProtobufEditLayoutResponse,
+            ProtobufFocusOrCreateTabResponse, ProtobufGenerateRandomNameResponse,
+            ProtobufGetFocusedPaneInfoResponse, ProtobufGetLayoutDirResponse,
+            ProtobufGetPaneCwdResponse, ProtobufGetPaneInfoResponse, ProtobufGetPanePidResponse,
+            ProtobufGetPaneRunningCommandResponse, ProtobufGetSessionEnvironmentVariablesResponse,
+            ProtobufGetSessionListResponse, ProtobufGetTabInfoResponse,
+            ProtobufHideFloatingPanesResponse, ProtobufKillSessionsResponse,
+            ProtobufNewTabResponse, ProtobufNewTabUnfocusedResponse, ProtobufNewTabsResponse,
+            ProtobufNewTiledPaneInTabResponse, ProtobufOpenCommandPaneBackgroundResponse,
             ProtobufOpenCommandPaneFloatingNearPluginResponse,
             ProtobufOpenCommandPaneFloatingResponse,
             ProtobufOpenCommandPaneInPlaceOfPaneIdResponse,
@@ -108,12 +111,14 @@ use zellij_utils::{
             ProtobufOpenTerminalInPlaceOfPluginResponse, ProtobufOpenTerminalInPlaceResponse,
             ProtobufOpenTerminalNearPluginResponse,
             ProtobufOpenTerminalPaneInPlaceOfPaneIdResponse, ProtobufOpenTerminalResponse,
-            ProtobufParseLayoutResponse, ProtobufPluginCommand, ProtobufRenameLayoutResponse,
-            ProtobufSaveLayoutResponse, ProtobufSaveSessionResponse,
+            ProtobufParseLayoutResponse, ProtobufPluginCommand, ProtobufReadConfigResponse,
+            ProtobufRenameLayoutResponse, ProtobufSaveLayoutResponse, ProtobufSaveSessionResponse,
             ProtobufShowFloatingPanesResponse, ProtobufSlotCommandResponse,
+            ProtobufWriteThemeFileResponse,
         },
         plugin_ids::{ProtobufPluginIds, ProtobufZellijVersion},
     },
+    prompt::{PromptRequest, PromptResult},
 };
 
 #[cfg(feature = "web_server_capability")]
@@ -122,26 +127,95 @@ use zellij_utils::plugin_api::plugin_command::{
     RevokeTokenResponse,
 };
 
+/// For the errors a command's handler logs instead of returning: logs `$arg`
+/// as `log::error!` would, and keeps it for the plugin's error log (the
+/// command handler collects these, see `collect_swallowed_errors`). Only
+/// for code that runs on the command's own thread; a spawned thread's
+/// errors would never be collected.
+macro_rules! log_plugin_error {
+    ($format:literal $($arg:tt)*) => {{
+        let message = format!($format $($arg)*);
+        log::error!("{}", message);
+        // Redacted diagnostics show the format string, not the arguments:
+        // those are the plugin's, such as paths and command lines.
+        zellij_utils::errors::note_swallowed_error(
+            &super::error_log::redacted_format($format),
+            &message,
+        );
+    }};
+}
+
+/// Like `log_plugin_error`, at warning level: for a command the host
+/// refuses or skips without telling the plugin.
+macro_rules! log_plugin_warning {
+    ($format:literal $($arg:tt)*) => {{
+        let message = format!($format $($arg)*);
+        log::warn!("{}", message);
+        zellij_utils::errors::note_swallowed_error(
+            &super::error_log::redacted_format($format),
+            &message,
+        );
+    }};
+}
+
 macro_rules! apply_action {
     ($action:ident, $error_message:ident, $env: ident) => {
-        match route_action(
-            $action,
-            acting_client(&$env),
-            None,
-            source_pane(&$env),
-            $env.senders.clone(),
-            $env.default_shell.clone(),
-            None,
-            $env.default_mode.clone(),
-            None,
-        ) {
+        match {
+            let _blocking_call_guard = BlockingCallGuard::new(&$env);
+            route_action(
+                $action,
+                acting_client(&$env),
+                None,
+                source_pane(&$env),
+                $env.senders.clone(),
+                $env.default_shell.clone(),
+                None,
+                $env.default_mode.clone(),
+                None,
+                false,
+            )
+        } {
             Ok((_, result)) => result,
             Err(e) => {
-                log::error!("{}: {:?}", $error_message(), e);
+                let message = format!("{}: {:?}", $error_message(), e);
+                log::error!("{}", message);
+                // The error can hold the action's arguments.
+                zellij_utils::errors::note_swallowed_error(
+                    &format!(
+                        "the action failed; {}",
+                        zellij_utils::errors::DETAILS_IN_LOG
+                    ),
+                    &message,
+                );
                 None
             },
         }
     };
+}
+
+struct BlockingCallGuard {
+    in_blocking_call: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl BlockingCallGuard {
+    fn new(env: &PluginEnv) -> Self {
+        let in_blocking_call = env
+            .shared
+            .as_ref()
+            .map(|shared| shared.in_blocking_call.clone());
+        if let Some(in_blocking_call) = &in_blocking_call {
+            in_blocking_call.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        BlockingCallGuard { in_blocking_call }
+    }
+}
+
+impl Drop for BlockingCallGuard {
+    fn drop(&mut self) {
+        if let Some(in_blocking_call) = &self.in_blocking_call {
+            in_blocking_call.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
 }
 
 fn translate_plugin_path(env: &PluginEnv, path: PathBuf) -> PathBuf {
@@ -208,6 +282,9 @@ fn is_self_command(command: &PluginCommand) -> bool {
             | PluginCommand::ShowSelf(..)
             | PluginCommand::CloseSelf
             | PluginCommand::SetSelfMouseSelectionSupport(..)
+            | PluginCommand::SetSelfCollapsed(..)
+            | PluginCommand::SetLiveView(..)
+            | PluginCommand::SetLiveViewInput(..)
     ) || self_command_has_response(command)
 }
 
@@ -225,6 +302,71 @@ fn self_command_has_response(command: &PluginCommand) -> bool {
             | PluginCommand::OpenCommandPaneInPlaceOfPlugin(..)
     )
 }
+
+/// A command answering its plugin with an error, such as a layout that
+/// exists already or a pane that's gone: the plugin gets the error as ever,
+/// and the trace and the plugin's error log count the command as failed.
+/// Redacted, in Zellij's own words: the message can name what the plugin
+/// passed in.
+fn answering_error(message: String) -> String {
+    note_answer_error(&message);
+    message
+}
+
+fn note_answer_error(message: &str) {
+    zellij_utils::errors::note_swallowed_error(
+        &format!(
+            "the command answered with an error; {}",
+            zellij_utils::errors::DETAILS_IN_LOG
+        ),
+        message,
+    );
+}
+
+/// Whether a query's request went out to the thread that holds what it
+/// asks about. One that didn't is counted as a failed command here, once:
+/// no answer comes, and the query answers its error at once.
+fn request_sent(sent: Result<()>) -> bool {
+    let went = sent.is_ok();
+    sent.non_fatal();
+    went
+}
+
+/// A query's answer from the thread that holds what it asked about, such
+/// as an error for a pane that closed meanwhile: that counts the command as
+/// failed, as an error answered here does. A timeout or a lost channel is
+/// counted where it's logged, not here.
+fn answered<A: QueryAnswer>(answer: A) -> A {
+    if let Some(error) = answer.error() {
+        note_answer_error(error);
+    }
+    answer
+}
+
+trait QueryAnswer {
+    fn error(&self) -> Option<&str>;
+}
+
+macro_rules! query_answer {
+    ($($response:ident),*) => {
+        $(impl QueryAnswer for $response {
+            fn error(&self) -> Option<&str> {
+                match self {
+                    $response::Err(error) => Some(error),
+                    _ => None,
+                }
+            }
+        })*
+    };
+}
+
+query_answer!(
+    GetFocusedPaneInfoResponse,
+    PaneScrollbackResponse,
+    GetPanePidResponse,
+    GetPaneRunningCommandResponse,
+    GetPaneCwdResponse
+);
 
 fn self_command_is_forbidden(env: &PluginEnv, command: &PluginCommand) -> bool {
     match env.shared.as_ref() {
@@ -249,6 +391,7 @@ fn slot_command_target(env: &PluginEnv, slot_id: PluginId) -> std::result::Resul
 }
 
 fn write_slot_command_response(env: &PluginEnv, result: std::result::Result<(), String>) {
+    let result = result.map_err(answering_error);
     let response = ProtobufSlotCommandResponse::from(result);
     wasi_write_object(env, &response.encode_to_vec())
         .with_context(|| format!("failed to write slot command response"))
@@ -309,6 +452,350 @@ fn close_slot(env: &PluginEnv, slot_id: PluginId) {
     write_slot_command_response(env, result);
 }
 
+fn set_collapsed_slot(env: &PluginEnv, slot_id: PluginId, collapsed: bool) {
+    let result = slot_command_target(env, slot_id).and_then(|_| {
+        env.senders
+            .send_to_screen(ScreenInstruction::SetPaneCollapsed(
+                PaneId::Plugin(slot_id),
+                collapsed,
+            ))
+            .map_err(|e| e.to_string())
+    });
+    write_slot_command_response(env, result);
+}
+
+fn open_context_menu(env: &PluginEnv, target: ContextMenuTarget, line: usize, column: usize) {
+    env.senders
+        .send_to_screen(ScreenInstruction::OpenContextMenuFromPlugin {
+            plugin_id: self_pane_id(env),
+            client_id: acting_client(env),
+            target,
+            line,
+            column,
+        })
+        .with_context(|| format!("failed to open context menu"))
+        .non_fatal();
+}
+
+fn open_plugin_popup(
+    env: &PluginEnv,
+    plugin_url: String,
+    configuration: BTreeMap<String, String>,
+    line: usize,
+    column: usize,
+    width: usize,
+    height: usize,
+    options: PopupOptions,
+) {
+    let run_plugin_or_alias = match RunPluginOrAlias::from_url(
+        &plugin_url,
+        &Some(configuration),
+        None,
+        Some(env.plugin_cwd.clone()),
+    ) {
+        Ok(run_plugin_or_alias) => run_plugin_or_alias,
+        Err(e) => {
+            log_plugin_error!("Failed to open popup: {}", e);
+            return;
+        },
+    };
+    env.senders
+        .send_to_screen(ScreenInstruction::OpenPluginPopup {
+            requesting_plugin_id: self_pane_id(env),
+            client_id: acting_client(env),
+            run_plugin_or_alias,
+            line,
+            column,
+            width,
+            height,
+            options,
+        })
+        .with_context(|| format!("failed to open popup"))
+        .non_fatal();
+}
+
+fn run_context_menu_item(env: &PluginEnv, index: usize) {
+    let client_id = acting_client(env);
+    let plugin_id = env.plugin_id;
+    let (response_sender, response_receiver) = crossbeam::channel::bounded(1);
+    if env
+        .senders
+        .send_to_screen(ScreenInstruction::GetContextMenuItemActions {
+            plugin_id,
+            client_id,
+            index,
+            response_channel: response_sender,
+        })
+        .is_err()
+    {
+        log_plugin_error!("Failed to request context menu item {}", index);
+        return;
+    }
+    let actions = match response_receiver.recv_timeout(Duration::from_secs(5)) {
+        Ok(actions) => actions,
+        Err(e) => {
+            log_plugin_error!("Failed to get context menu item {}: {:?}", index, e);
+            return;
+        },
+    };
+    let senders = env.senders.clone();
+    let default_shell = env.default_shell.clone();
+    let default_mode = env.default_mode.clone();
+    thread::spawn(move || {
+        for action in actions {
+            if let Err(e) = route_action(
+                action,
+                client_id,
+                None,
+                Some(PaneId::Plugin(plugin_id)),
+                senders.clone(),
+                default_shell.clone(),
+                None,
+                default_mode,
+                None,
+                false,
+            ) {
+                log::error!("Failed to run context menu action: {:?}", e);
+            }
+        }
+    });
+}
+
+fn get_session_suggestions(env: &PluginEnv, limit: usize) {
+    let _ = env
+        .senders
+        .send_to_background_jobs(BackgroundJob::SessionSuggestions(
+            SessionSuggestionsJob::GetSuggestions {
+                plugin_id: env.plugin_id,
+                client_id: env.client_id,
+                limit,
+            },
+        ));
+}
+
+fn set_popup_focused(env: &PluginEnv, focused: bool) {
+    env.senders
+        .send_to_screen(ScreenInstruction::SetPopupFocused {
+            plugin_id: env.plugin_id,
+            focused,
+        })
+        .with_context(|| format!("failed to change popup focus"))
+        .non_fatal();
+}
+
+fn popup_to_floating_pane(env: &mut PluginEnv, coordinates: Option<FloatingPaneCoordinates>) {
+    env.pending_popup_size = None;
+    env.senders
+        .send_to_screen(ScreenInstruction::PopupToFloatingPane {
+            plugin_id: env.plugin_id,
+            coordinates,
+        })
+        .with_context(|| format!("failed to move popup to a floating pane"))
+        .non_fatal();
+}
+
+fn switch_session_and_close_current(
+    env: &PluginEnv,
+    connect_to_session: ConnectToSession,
+) -> Result<()> {
+    let err_context = || format!("Failed to switch session");
+    let (completion_tx, completion_rx) = oneshot::channel();
+    if connect_to_session
+        .name
+        .as_ref()
+        .map(|s| s.contains('/'))
+        .unwrap_or(false)
+    {
+        log_plugin_error!("Session names cannot contain \'/\'");
+        return Ok(());
+    }
+    let client_id = acting_client(env);
+    let connect_to_session = ConnectToSession {
+        tab_position: connect_to_session.tab_position.map(|p| p + 1),
+        cwd: connect_to_session
+            .cwd
+            .map(|c| translate_plugin_path(env, c))
+            .or_else(|| Some(env.plugin_cwd.clone())),
+        ..connect_to_session
+    };
+    env.senders
+        .send_to_server(ServerInstruction::SwitchSessionAndCloseCurrent(
+            connect_to_session,
+            client_id,
+            Some(NotificationEnd::new(completion_tx)),
+        ))
+        .with_context(err_context)?;
+    let _ = wait_for_action_completion(completion_rx, "switch_session_and_close_current", false);
+    Ok(())
+}
+
+fn get_session_preview(
+    env: &PluginEnv,
+    name: String,
+    tab_index: Option<usize>,
+    pane_id: Option<(u32, bool)>,
+    anchor: Option<zellij_utils::data::PreviewAnchor>,
+) {
+    let _ = env
+        .senders
+        .send_to_background_jobs(BackgroundJob::SessionPreview {
+            plugin_id: env.plugin_id,
+            client_id: env.client_id,
+            session_name: name,
+            tab_index,
+            pane_id,
+            anchor,
+        });
+}
+
+fn session_pane_command(
+    env: &PluginEnv,
+    session_name: Option<String>,
+    command: crate::screen::SessionPaneCommand,
+) {
+    let _ = env
+        .senders
+        .send_to_screen(ScreenInstruction::SessionPaneCommand {
+            session_name,
+            command,
+            client_id: acting_client(env),
+            completion: None,
+        });
+}
+
+fn open_session_terminal(env: &PluginEnv, request: zellij_utils::data::SessionTerminalRequest) {
+    let creates_a_session = request.creates_a_session();
+    let mut layout_holder = ConnectToSession {
+        layout: request.layout.clone(),
+        ..Default::default()
+    };
+    if let Some(layout_dir) = env.layout_dir.clone().or_else(default_layout_dir) {
+        layout_holder.apply_layout_dir(&layout_dir);
+    }
+    let cwd = request
+        .cwd
+        .clone()
+        .map(|c| translate_plugin_path(env, c))
+        .or_else(|| creates_a_session.then(|| env.plugin_cwd.clone()));
+    let _ = std::thread::Builder::new()
+        .name("open_session_terminal".to_owned())
+        .spawn(move || {
+            let request = zellij_utils::app_control::OpenWindowRequest {
+                create: request.new_window || request.session_name.is_none(),
+                session: request.session_name,
+                pane_id: request.pane_id.map(|p| match p {
+                    zellij_utils::data::PaneId::Terminal(id) => (id, false),
+                    zellij_utils::data::PaneId::Plugin(id) => (id, true),
+                }),
+                layout: layout_holder.layout,
+                cwd,
+                ..Default::default()
+            };
+            if let Err(e) = crate::desktop_app::open_window(request) {
+                log::info!("The desktop app did not open the session window: {}", e);
+            }
+        });
+}
+
+fn mark_all_seen(env: &PluginEnv, session_name: Option<String>) {
+    let _ = env.senders.send_to_screen(ScreenInstruction::MarkAllSeen {
+        session: session_name,
+        this_session: false,
+        completion: None,
+    });
+}
+
+fn get_saved_session_preview(env: &PluginEnv, name: String) {
+    let _ = env
+        .senders
+        .send_to_background_jobs(BackgroundJob::SavedSessionPreview {
+            plugin_id: env.plugin_id,
+            client_id: env.client_id,
+            session_name: name,
+        });
+}
+
+fn may_change_desktop_integration(location: &RunPluginLocation) -> bool {
+    matches!(location, RunPluginLocation::Zellij(_))
+}
+
+fn remote_connections(env: &PluginEnv, command: zellij_utils::remote::RemoteCommand) {
+    let client_id = acting_client(env);
+    let _ = env
+        .senders
+        .send_to_background_jobs(crate::background_jobs::BackgroundJob::Remote(
+            crate::remote_service::RemoteJob::Command { client_id, command },
+        ));
+}
+
+fn desktop_integration(env: &PluginEnv, request: String) {
+    let send_plugin_instructions = env.senders.to_plugin.clone();
+    let plugin_id = env.plugin_id;
+    let client_id = acting_client(env);
+    let allowed = may_change_desktop_integration(&env.plugin.location);
+    if !allowed {
+        log_plugin_warning!(
+            "Ignoring a desktop integration request from {}: only built-in plugins may make it",
+            env.plugin.location.display()
+        );
+    }
+    let _ = std::thread::Builder::new()
+        .name("desktop_integration".to_owned())
+        .spawn(move || {
+            let response = if allowed {
+                crate::desktop_app::desktop_integration(&request)
+            } else {
+                zellij_utils::desktop_integration::Response::Error(
+                    "Only built-in plugins may change the desktop integration".to_owned(),
+                )
+                .to_json()
+            };
+            if let Some(sender) = send_plugin_instructions {
+                let _ = sender.send(PluginInstruction::Update(vec![(
+                    Some(plugin_id),
+                    Some(client_id),
+                    Event::DesktopIntegration(response),
+                )]));
+            }
+        });
+}
+
+fn register_settings_entry(env: &PluginEnv, title: String) {
+    let plugin_identity = (
+        env.plugin.location.clone(),
+        env.plugin.initial_userspace_configuration.clone(),
+    );
+    env.senders
+        .send_to_plugin(PluginInstruction::RegisterSettingsEntry {
+            plugin_id: env.plugin_id,
+            plugin_identity,
+            title,
+        })
+        .with_context(|| format!("failed to register a settings entry for {}", env.name()))
+        .non_fatal();
+}
+
+fn unregister_settings_entry(env: &PluginEnv) {
+    env.senders
+        .send_to_plugin(PluginInstruction::UnregisterSettingsEntry(env.plugin_id))
+        .with_context(|| format!("failed to unregister the settings entry of {}", env.name()))
+        .non_fatal();
+}
+
+fn set_popup_size(env: &mut PluginEnv, width: usize, height: usize) {
+    if env.shared.is_none() {
+        env.pending_popup_size = Some((width, height));
+    }
+    env.senders
+        .send_to_screen(ScreenInstruction::SetPopupSize {
+            plugin_id: self_pane_id(env),
+            width,
+            height,
+        })
+        .with_context(|| format!("failed to set popup size"))
+        .non_fatal();
+}
+
 pub fn zellij_exports(linker: &mut Linker<PluginEnv>) {
     linker
         .func_wrap("zellij", "host_run_plugin_command", host_run_plugin_command)
@@ -319,13 +806,34 @@ fn host_run_plugin_command(mut caller: Caller<'_, PluginEnv>) {
     let mut env = caller.data_mut();
     let plugin_command = env.name();
     let err_context = || format!("failed to run plugin command {}", plugin_command);
-    wasi_read_bytes(env)
+    // Filled in as the command gets further, to say what went wrong if it
+    // fails: the plugin's error log keeps it (diagnostics).
+    let mut command_type: Option<CommandType> = None;
+    let mut forbidden = false;
+    let mut denied = false;
+    let mut denied_permission: Option<PermissionType> = None;
+    let mut summary: Option<String> = None;
+    // Read once: the record's summary and message take the same form.
+    let redact = env.api_trace.redacts();
+    // The trace leaves out its subscribers' own commands: tracing them would
+    // feed each batch into the next.
+    let trace_started = (env.api_trace.is_active() && !env.api_trace.excludes(env.plugin_id))
+        .then(std::time::Instant::now);
+    // The errors the command's handler logs instead of returning, with
+    // non_fatal() or log_plugin_error!, are the plugin's errors too.
+    let swallowed = zellij_utils::errors::collect_swallowed_errors();
+    let result = wasi_read_bytes(env)
         .and_then(|bytes| {
             let command: ProtobufPluginCommand = ProtobufPluginCommand::decode(bytes.as_slice())?;
             let command: PluginCommand = command
                 .try_into()
                 .map_err(|e| anyhow!("failed to convert serialized command: {}", e))?;
+            command_type = Some(CommandType::from(&command));
+            if trace_started.is_some() {
+                summary = super::api_trace::summarize(&command, redact);
+            }
             if self_command_is_forbidden(&env, &command) {
+                forbidden = true;
                 if self_command_has_response(&command) {
                     wasi_write_object(env, &Vec::<u8>::new())?;
                 }
@@ -344,6 +852,167 @@ fn host_run_plugin_command(mut caller: Caller<'_, PluginEnv>) {
                         show_slot(env, slot_id, should_float_if_hidden)
                     },
                     PluginCommand::CloseSlot(slot_id) => close_slot(env, slot_id),
+                    PluginCommand::SetCollapsedSlot(slot_id, collapsed) => {
+                        set_collapsed_slot(env, slot_id, collapsed)
+                    },
+                    PluginCommand::OpenContextMenu {
+                        target,
+                        line,
+                        column,
+                    } => open_context_menu(env, target, line, column),
+                    PluginCommand::OpenPluginPopup {
+                        plugin_url,
+                        configuration,
+                        line,
+                        column,
+                        width,
+                        height,
+                        options,
+                    } => open_plugin_popup(
+                        env,
+                        plugin_url,
+                        configuration,
+                        line,
+                        column,
+                        width,
+                        height,
+                        options,
+                    ),
+                    PluginCommand::SetPopupSize { width, height } => {
+                        set_popup_size(env, width, height)
+                    },
+                    PluginCommand::GetSessionSuggestions { limit } => {
+                        get_session_suggestions(env, limit)
+                    },
+                    PluginCommand::SetPopupFocused(focused) => set_popup_focused(env, focused),
+                    PluginCommand::PopupToFloatingPane(coordinates) => {
+                        popup_to_floating_pane(env, coordinates)
+                    },
+                    PluginCommand::SwitchSessionAndCloseCurrent(connect_to_session) => {
+                        switch_session_and_close_current(env, connect_to_session)?
+                    },
+                    PluginCommand::GetSessionPreview {
+                        name,
+                        tab_index,
+                        pane_id,
+                        anchor,
+                    } => get_session_preview(env, name, tab_index, pane_id, anchor),
+                    PluginCommand::MarkSessionPaneSeen {
+                        session_name,
+                        pane_id,
+                    } => session_pane_command(
+                        env,
+                        Some(session_name),
+                        crate::screen::SessionPaneCommand::MarkSeen(pane_id),
+                    ),
+                    PluginCommand::MarkAllSeen { session_name } => {
+                        mark_all_seen(env, session_name)
+                    },
+                    PluginCommand::OpenSessionTerminal(request) => {
+                        open_session_terminal(env, request)
+                    },
+                    PluginCommand::WriteToSessionPane {
+                        session_name,
+                        pane_id,
+                        bytes,
+                    } => session_pane_command(
+                        env,
+                        Some(session_name),
+                        crate::screen::SessionPaneCommand::Write(pane_id, bytes),
+                    ),
+                    PluginCommand::SendKeyToSessionPane {
+                        session_name,
+                        pane_id,
+                        key,
+                    } => session_pane_command(
+                        env,
+                        Some(session_name),
+                        crate::screen::SessionPaneCommand::Key(pane_id, key),
+                    ),
+                    PluginCommand::ToggleSessionPaneMute {
+                        session_name,
+                        pane_id,
+                    } => session_pane_command(
+                        env,
+                        Some(session_name),
+                        crate::screen::SessionPaneCommand::ToggleMute(pane_id),
+                    ),
+                    PluginCommand::ToggleSessionPaneIgnoreOutput {
+                        session_name,
+                        pane_id,
+                    } => session_pane_command(
+                        env,
+                        Some(session_name),
+                        crate::screen::SessionPaneCommand::ToggleIgnoreOutput(pane_id),
+                    ),
+                    PluginCommand::ToggleSessionPaneWatch {
+                        session_name,
+                        pane_id,
+                    } => session_pane_command(
+                        env,
+                        Some(session_name),
+                        crate::screen::SessionPaneCommand::ToggleWatch(pane_id),
+                    ),
+                    PluginCommand::FocusSessionPane {
+                        session_name,
+                        pane_id,
+                    } => session_pane_command(
+                        env,
+                        Some(session_name),
+                        crate::screen::SessionPaneCommand::Focus(pane_id),
+                    ),
+                    PluginCommand::SetLiveView(view) => set_live_view(env, view),
+                    PluginCommand::SetLiveViewInput(capture) => set_live_view_input(env, capture),
+                    PluginCommand::GetSavedSessionPreview(name) => {
+                        get_saved_session_preview(env, name)
+                    },
+                    PluginCommand::RegisterSettingsEntry(title) => {
+                        register_settings_entry(env, title)
+                    },
+                    PluginCommand::UnregisterSettingsEntry => unregister_settings_entry(env),
+                    PluginCommand::DesktopIntegration(request) => {
+                        desktop_integration(env, request)
+                    },
+                    PluginCommand::RemoteConnections(command) => {
+                        remote_connections(env, command)
+                    },
+                    PluginCommand::RunContextMenuItem(index) => {
+                        run_context_menu_item(env, index)
+                    },
+                    PluginCommand::ReadConfig => read_config(env),
+                    PluginCommand::RevertConfig(key) => revert_config(env, key),
+                    PluginCommand::UnsetConfigSetting(key) => unset_config_setting(env, key),
+                    PluginCommand::SaveConfig => save_config(env),
+                    PluginCommand::OverwriteConfigFile => overwrite_config_file(env),
+                    PluginCommand::ReloadConfigFile => reload_config_file(env),
+                    PluginCommand::ReplaceConfigBlocks(blocks) => replace_config_blocks(env, blocks),
+                    PluginCommand::ResetKeys {
+                        keys,
+                        write_config_to_disk,
+                    } => reset_keys(env, keys, write_config_to_disk),
+                    PluginCommand::ResetMousebinds {
+                        triggers,
+                        write_config_to_disk,
+                    } => reset_mousebinds(env, triggers, write_config_to_disk),
+                    PluginCommand::WriteThemeFile {
+                        name,
+                        copy_from,
+                        colours,
+                    } => write_theme_file(env, name, copy_from, colours),
+                    PluginCommand::DeleteThemeFile { name } => delete_theme_file(env, name),
+                    PluginCommand::SaveKeybindsAsPreset { new_name } => {
+                        save_keybinds_as_preset(env, new_name)
+                    },
+                    PluginCommand::Prompt {
+                        request_id,
+                        request,
+                    } => prompt(env, request_id, request),
+                    PluginCommand::ReplyToPrompt { request_id, result } => {
+                        reply_to_prompt(env, request_id, result)
+                    },
+                    PluginCommand::CopyKeybindPreset { preset, new_name } => {
+                        copy_keybind_preset(env, preset, new_name)
+                    },
                     PluginCommand::Subscribe(event_list) => subscribe(env, event_list)?,
                     PluginCommand::Unsubscribe(event_list) => unsubscribe(env, event_list)?,
                     PluginCommand::SetSelectable(selectable) => set_selectable(env, selectable),
@@ -529,6 +1198,13 @@ fn host_run_plugin_command(mut caller: Caller<'_, PluginEnv>) {
                     PluginCommand::SetPaneFrameStyle(pane_frame_style) => {
                         set_pane_frame_style(env, pane_frame_style)
                     },
+                    PluginCommand::ToggleBars(bars) => {
+                        apply_bars_action(env, Action::ToggleBars { bars })
+                    },
+                    PluginCommand::HideBars(bars) => {
+                        apply_bars_action(env, Action::HideBars { bars })
+                    },
+                    PluginCommand::ShowBars => apply_bars_action(env, Action::ShowBars),
                     PluginCommand::TogglePaneEmbedOrEject => toggle_pane_embed_or_eject(env),
                     PluginCommand::UndoRenamePane => undo_rename_pane(env),
                     PluginCommand::CloseFocus => close_focus(env),
@@ -596,11 +1272,16 @@ fn host_run_plugin_command(mut caller: Caller<'_, PluginEnv>) {
                         connect_to_session.pane_id,
                         connect_to_session.layout,
                         connect_to_session.cwd,
+                        connect_to_session.switch_context,
                     )?,
                     PluginCommand::DeleteDeadSession(session_name) => {
-                        delete_dead_session(session_name)?
+                        delete_dead_session(session_name)?;
+                        notify_session_index_changed(env);
                     },
-                    PluginCommand::DeleteAllDeadSessions => delete_all_dead_sessions()?,
+                    PluginCommand::DeleteAllDeadSessions => {
+                        delete_all_dead_sessions()?;
+                        notify_session_index_changed(env);
+                    },
                     PluginCommand::OpenFileInPlace(file_to_open, context) => {
                         open_file_in_place(env, file_to_open, context)
                     },
@@ -639,6 +1320,9 @@ fn host_run_plugin_command(mut caller: Caller<'_, PluginEnv>) {
                     PluginCommand::CliPipeOutput(pipe_name, output) => {
                         cli_pipe_output(env, pipe_name, output)?
                     },
+                    PluginCommand::SetCliPipeExitCode(pipe_name, exit_code) => {
+                        set_cli_pipe_exit_code(env, pipe_name, exit_code)?
+                    },
                     PluginCommand::MessageToPlugin(message) => message_to_plugin(env, message)?,
                     PluginCommand::DisconnectOtherClients => disconnect_other_clients(env),
                     PluginCommand::KillSessions(session_list) => kill_sessions(session_list),
@@ -649,7 +1333,8 @@ fn host_run_plugin_command(mut caller: Caller<'_, PluginEnv>) {
                         delete_dead_session_and_reply(env, session_name)
                     },
                     PluginCommand::DeleteAllDeadSessionsAndReply => {
-                        delete_all_dead_sessions_and_reply(env)
+                        delete_all_dead_sessions_and_reply(env);
+                        notify_session_index_changed(env);
                     },
                     PluginCommand::ScanHostFolder(folder_to_scan) => {
                         scan_host_folder(env, folder_to_scan)
@@ -741,8 +1426,8 @@ fn host_run_plugin_command(mut caller: Caller<'_, PluginEnv>) {
                     PluginCommand::TogglePaneIdFullscreen(pane_id) => {
                         toggle_pane_id_fullscreen(env, pane_id.into())
                     },
-                    PluginCommand::TogglePaneEmbedOrEjectForPaneId(pane_id) => {
-                        toggle_pane_embed_or_eject_for_pane_id(env, pane_id.into())
+                    PluginCommand::TogglePaneEmbedOrEjectForPaneId(pane_id, show_and_focus) => {
+                        toggle_pane_embed_or_eject_for_pane_id(env, pane_id.into(), show_and_focus)
                     },
                     PluginCommand::CloseTabWithIndex(tab_index) => {
                         close_tab_with_index(env, tab_index)
@@ -794,6 +1479,9 @@ fn host_run_plugin_command(mut caller: Caller<'_, PluginEnv>) {
                         write_config_to_disk,
                     } => rebind_keys(env, keys_to_rebind, keys_to_unbind, write_config_to_disk)?,
                     PluginCommand::ListClients => list_clients(env),
+                    PluginCommand::RequestDiagnostics(request) => {
+                        request_diagnostics(env, request)
+                    },
                     PluginCommand::ChangeHostFolder(new_host_folder) => {
                         change_host_folder(env, new_host_folder)
                     },
@@ -881,6 +1569,9 @@ fn host_run_plugin_command(mut caller: Caller<'_, PluginEnv>) {
                     PluginCommand::StopSharingCurrentSession => stop_sharing_current_session(env),
                     PluginCommand::SetSelfMouseSelectionSupport(selection_support) => {
                         set_self_mouse_selection_support(env, selection_support);
+                    },
+                    PluginCommand::SetSelfCollapsed(collapsed) => {
+                        set_self_collapsed(env, collapsed);
                     },
                     PluginCommand::GenerateWebLoginToken(token_label, read_only) => {
                         generate_web_login_token(env, token_label, read_only);
@@ -986,6 +1677,8 @@ fn host_run_plugin_command(mut caller: Caller<'_, PluginEnv>) {
                     },
                 },
                 (PermissionStatus::Denied, permission) => {
+                    denied = true;
+                    denied_permission = permission;
                     log::error!(
                         "Plugin '{}' permission '{}' denied - Command '{:?}' denied",
                         env.name(),
@@ -994,10 +1687,87 @@ fn host_run_plugin_command(mut caller: Caller<'_, PluginEnv>) {
                             .unwrap_or("UNKNOWN".to_owned()),
                         CommandType::from_str(&command.to_string()).with_context(err_context)?
                     );
+                    env.error_reports.report(
+                        &env.senders,
+                        env.plugin_id,
+                        zellij_utils::diagnostics::PluginErrorKind::Denied,
+                        command_type,
+                        permission,
+                        super::error_log::Message::fixed(
+                            "the plugin doesn't have the permission this command needs",
+                        ),
+                    );
                 },
             };
             Ok(())
-        })
+        });
+    use super::error_log::Message;
+    use zellij_utils::diagnostics::PluginErrorKind;
+    // Before this function's own non_fatal() below, which isn't the
+    // handler's.
+    let swallowed: Vec<Message> = swallowed
+        .take()
+        .into_iter()
+        .map(|error| Message::new(&error.reason, &error.message))
+        .collect();
+    let failure = result.as_ref().err().map(|error| {
+        let full = format!("{error:#}");
+        if forbidden {
+            // Zellij's own words, naming only the command.
+            (PluginErrorKind::Forbidden, Message::fixed(&full))
+        } else {
+            let kind = if command_type.is_none() {
+                PluginErrorKind::Undecodable
+            } else {
+                PluginErrorKind::Failed
+            };
+            let reason = zellij_utils::errors::redacted_reason(error);
+            (kind, Message::new(&reason, &full))
+        }
+    });
+    if let Some((kind, message)) = &failure {
+        env.error_reports.report(
+            &env.senders,
+            env.plugin_id,
+            *kind,
+            command_type,
+            None,
+            message.clone(),
+        );
+    }
+    for message in &swallowed {
+        env.error_reports.report(
+            &env.senders,
+            env.plugin_id,
+            PluginErrorKind::Failed,
+            command_type,
+            None,
+            message.clone(),
+        );
+    }
+    if let Some(started) = trace_started {
+        let outcome = super::api_trace::outcome_of(
+            failure.as_ref().map(|(kind, _)| *kind),
+            denied,
+            !swallowed.is_empty(),
+        );
+        env.api_trace.record(
+            &env.senders,
+            env.plugin_id,
+            command_type,
+            super::api_trace::CommandOutcome {
+                outcome,
+                permission: denied_permission,
+                message: failure
+                    .map(|(_, message)| message)
+                    .or_else(|| swallowed.into_iter().next()),
+                summary,
+                redacted: redact,
+            },
+            started,
+        );
+    }
+    result
         .with_context(|| format!("failed to run plugin command {}", env.name()))
         .non_fatal();
 }
@@ -1007,6 +1777,31 @@ fn subscribe(env: &PluginEnv, event_list: HashSet<EventType>) -> Result<()> {
         .lock()
         .to_anyhow()?
         .extend(event_list.clone());
+    if event_list.contains(&EventType::PluginApiTrace) {
+        // Subscribing turns the trace on if the plugin may read it. Without
+        // the permission, it neither turns the trace on nor drops out of it;
+        // a later grant counts it in.
+        // A worker receives no events: its subscriptions aren't its plugin's.
+        if !env.is_worker {
+            env.api_trace
+                .set_subscribed(env.trace_reader(), env.may_read_diagnostics());
+        }
+        let _ = env
+            .senders
+            .send_to_plugin(PluginInstruction::ApiTraceSubscriptionsChanged);
+    }
+    if event_list.contains(&EventType::SessionCountsUpdate)
+        || event_list.contains(&EventType::FolderSessionsUpdate)
+    {
+        let _ = env
+            .senders
+            .send_to_background_jobs(BackgroundJob::SessionSuggestions(
+                SessionSuggestionsJob::Subscribe {
+                    plugin_id: env.plugin_id,
+                    client_id: env.client_id,
+                },
+            ));
+    }
     env.senders
         .send_to_plugin(PluginInstruction::PluginSubscribedToEvents(
             env.plugin_id,
@@ -1027,6 +1822,16 @@ fn cli_pipe_output(env: &PluginEnv, pipe_name: String, output: String) -> Result
     env.senders
         .send_to_server(ServerInstruction::CliPipeOutput(pipe_name, output))
         .context("failed to send pipe output")
+}
+
+fn set_cli_pipe_exit_code(env: &PluginEnv, pipe_name: String, exit_code: i32) -> Result<()> {
+    env.senders
+        .send_to_plugin(PluginInstruction::SetCliPipeExitCode {
+            pipe_id: pipe_name,
+            exit_code,
+            plugin_id: env.plugin_id,
+        })
+        .context("failed to set pipe exit code")
 }
 
 fn message_to_plugin(env: &PluginEnv, mut message_to_plugin: MessageToPlugin) -> Result<()> {
@@ -1052,10 +1857,32 @@ fn message_to_plugin(env: &PluginEnv, mut message_to_plugin: MessageToPlugin) ->
 }
 
 fn unsubscribe(env: &PluginEnv, event_list: HashSet<EventType>) -> Result<()> {
-    env.subscriptions
-        .lock()
-        .to_anyhow()?
-        .retain(|k| !event_list.contains(k));
+    let still_subscribed_to_sessions = {
+        let mut subscriptions = env.subscriptions.lock().to_anyhow()?;
+        subscriptions.retain(|k| !event_list.contains(k));
+        subscriptions.contains(&EventType::SessionCountsUpdate)
+            || subscriptions.contains(&EventType::FolderSessionsUpdate)
+    };
+    if event_list.contains(&EventType::PluginApiTrace) {
+        if !env.is_worker {
+            env.api_trace.set_subscribed(env.trace_reader(), false);
+        }
+        let _ = env
+            .senders
+            .send_to_plugin(PluginInstruction::ApiTraceSubscriptionsChanged);
+    }
+    if !still_subscribed_to_sessions
+        && (event_list.contains(&EventType::SessionCountsUpdate)
+            || event_list.contains(&EventType::FolderSessionsUpdate))
+    {
+        let _ = env
+            .senders
+            .send_to_background_jobs(BackgroundJob::SessionSuggestions(
+                SessionSuggestionsJob::Unsubscribe {
+                    plugin_id: env.plugin_id,
+                },
+            ));
+    }
     Ok(())
 }
 
@@ -1185,7 +2012,9 @@ fn dump_layout(env: &PluginEnv, layout_name: String) {
             result: Some(dump_layout_response::Result::LayoutContent(layout_content)),
         },
         Err(e) => ProtobufDumpLayoutResponse {
-            result: Some(dump_layout_response::Result::Error(e.to_string())),
+            result: Some(dump_layout_response::Result::Error(answering_error(
+                e.to_string(),
+            ))),
         },
     };
 
@@ -1262,6 +2091,7 @@ fn open_command_pane_in_new_tab(
             context,
         )),
         use_terminal_title: false,
+        notify: false,
     };
     let initial_panes = Some(vec![CommandOrPlugin::Command(run_command_action)]);
     let action = Action::NewTab {
@@ -1305,7 +2135,7 @@ fn open_plugin_pane_in_new_tab(
     let run_plugin_or_alias = match run_plugin_or_alias {
         Ok(r) => r,
         Err(e) => {
-            log::error!("Failed to parse plugin url '{}': {}", plugin_url, e);
+            log_plugin_error!("Failed to parse plugin url '{}': {}", plugin_url, e);
             let response =
                 ProtobufOpenPaneInNewTabResponse::from(OpenPaneInNewTabResponse::default());
             wasi_write_object(env, &response.encode_to_vec())
@@ -1360,7 +2190,7 @@ fn open_plugin_pane_floating(
     let run_plugin_or_alias = match run_plugin_or_alias {
         Ok(r) => r,
         Err(e) => {
-            log::error!("Failed to parse plugin url '{}': {}", plugin_url, e);
+            log_plugin_error!("Failed to parse plugin url '{}': {}", plugin_url, e);
             let response = ProtobufOpenPluginPaneFloatingResponse::from(
                 OpenPluginPaneFloatingResponse::default(),
             );
@@ -1453,34 +2283,39 @@ fn get_focused_pane_info(env: &PluginEnv) {
     let (response_sender, response_receiver) = crossbeam::channel::bounded(1);
 
     // Send request to screen thread
-    env.senders
-        .send_to_screen(ScreenInstruction::GetFocusedPaneInfo {
-            client_id: acting_client(env),
-            response_channel: response_sender,
-        })
-        .with_context(err_context)
-        .non_fatal();
+    let sent = request_sent(
+        env.senders
+            .send_to_screen(ScreenInstruction::GetFocusedPaneInfo {
+                client_id: acting_client(env),
+                response_channel: response_sender,
+            })
+            .with_context(err_context),
+    );
 
     // Block waiting for response with 100ms timeout
-    let response = match response_receiver.recv_timeout(Duration::from_millis(100)) {
-        Ok(response) => response,
-        Err(RecvTimeoutError::Timeout) => {
-            log::error!(
-                "GetFocusedPaneInfo timed out for plugin {} for client {:?}",
-                env.plugin_id,
-                acting_client(env)
-            );
-            GetFocusedPaneInfoResponse::Err("Timeout retrieving focused pane info".to_string())
-        },
-        Err(RecvTimeoutError::Disconnected) => {
-            log::error!(
-                "GetFocusedPaneInfo channel disconnected for plugin {}",
-                env.plugin_id
-            );
-            GetFocusedPaneInfoResponse::Err(
-                "Channel disconnected while retrieving focused pane info".to_string(),
-            )
-        },
+    let response = if !sent {
+        GetFocusedPaneInfoResponse::Err("Failed to request focused pane info".to_string())
+    } else {
+        match response_receiver.recv_timeout(Duration::from_millis(100)) {
+            Ok(response) => answered(response),
+            Err(RecvTimeoutError::Timeout) => {
+                log_plugin_error!(
+                    "GetFocusedPaneInfo timed out for plugin {} for client {:?}",
+                    env.plugin_id,
+                    acting_client(env)
+                );
+                GetFocusedPaneInfoResponse::Err("Timeout retrieving focused pane info".to_string())
+            },
+            Err(RecvTimeoutError::Disconnected) => {
+                log_plugin_error!(
+                    "GetFocusedPaneInfo channel disconnected for plugin {}",
+                    env.plugin_id
+                );
+                GetFocusedPaneInfoResponse::Err(
+                    "Channel disconnected while retrieving focused pane info".to_string(),
+                )
+            },
+        }
     };
 
     // Convert to protobuf and write response back to plugin
@@ -1541,7 +2376,7 @@ fn parse_layout(env: &PluginEnv, layout_string: String) {
                     result: Some(parse_layout_response::Result::Metadata(protobuf_metadata)),
                 },
                 Err(e) => {
-                    log::error!("Failed to convert metadata to protobuf: {}", e);
+                    log_plugin_error!("Failed to convert metadata to protobuf: {}", e);
                     // Fallback to SyntaxError if conversion fails
                     let error = LayoutParsingError::SyntaxError;
                     let protobuf_error =
@@ -1576,7 +2411,7 @@ fn parse_layout(env: &PluginEnv, layout_string: String) {
             // Convert LayoutParsingError to protobuf
             // TryFrom is implemented in zellij-utils/src/plugin_api/event.rs:1293-1314
             let protobuf_error = error.try_into().unwrap_or_else(|e| {
-                log::error!("Failed to convert error to protobuf: {}", e);
+                log_plugin_error!("Failed to convert error to protobuf: {}", e);
                 ProtobufLayoutParsingError {
                     error_type: Some(ProtobufLayoutParsingErrorType::SyntaxError(
                         ProtobufSyntaxError {},
@@ -1665,6 +2500,7 @@ fn run_action(env: &PluginEnv, mut action: Action, context: BTreeMap<String, Str
             None,
             default_mode,
             None,
+            false,
         ) {
             Ok((_should_break, result)) => {
                 // Extract pane_id from ActionCompletionResult
@@ -1809,6 +2645,7 @@ fn open_file_near_plugin(
         ClientTabIndexOrPaneId::PaneId(PaneId::Plugin(self_pane_id(env))),
         Some(NotificationEnd::new(completion_tx)),
         false, // set_blocking
+        None,
     );
     let _ = env.senders.send_to_pty(pty_instr);
 
@@ -1856,6 +2693,7 @@ fn open_file_floating_near_plugin(
         ClientTabIndexOrPaneId::PaneId(PaneId::Plugin(self_pane_id(env))),
         Some(NotificationEnd::new(completion_tx)),
         false, // set_blocking
+        None,
     );
     let _ = env.senders.send_to_pty(pty_instr);
 
@@ -1896,6 +2734,7 @@ fn open_file_in_place_of_plugin(
         close_plugin_after_replace,
         ClientTabIndexOrPaneId::PaneId(PaneId::Plugin(self_pane_id(env))),
         Some(NotificationEnd::new(completion_tx)),
+        None,
     );
     let _ = env.senders.send_to_pty(pty_instr);
 
@@ -1977,6 +2816,7 @@ fn open_terminal_near_plugin(
         ClientTabIndexOrPaneId::PaneId(PaneId::Plugin(self_pane_id(env))),
         Some(NotificationEnd::new(completion_tx)),
         false, // set_blocking
+        None,
     ));
 
     // Wait for completion
@@ -2056,6 +2896,7 @@ fn open_terminal_floating_near_plugin(
         ClientTabIndexOrPaneId::PaneId(PaneId::Plugin(self_pane_id(env))),
         Some(NotificationEnd::new(completion_tx)),
         false, // set_blocking
+        None,
     ));
 
     // Wait for completion
@@ -2133,6 +2974,7 @@ fn open_terminal_in_place_of_plugin(
             close_plugin_after_replace,
             ClientTabIndexOrPaneId::PaneId(PaneId::Plugin(self_pane_id(env))),
             Some(NotificationEnd::new(completion_tx)),
+            None,
         ));
 
     // Wait for completion
@@ -2177,6 +3019,7 @@ fn open_command_pane_in_place_of_plugin(
             context,
         )),
         use_terminal_title,
+        notify: false,
     };
     let run_cmd = TerminalAction::RunCommand(run_command_action.into());
 
@@ -2190,6 +3033,7 @@ fn open_command_pane_in_place_of_plugin(
             close_plugin_after_replace,
             ClientTabIndexOrPaneId::PaneId(PaneId::Plugin(self_pane_id(env))),
             Some(NotificationEnd::new(completion_tx)),
+            None,
         ));
 
     // Wait for completion
@@ -2230,6 +3074,7 @@ fn open_terminal_pane_in_place_of_pane_id(
             close_replaced_pane,
             ClientTabIndexOrPaneId::PaneId(pane_id_to_replace.into()),
             Some(NotificationEnd::new(completion_tx)),
+            None,
         ));
 
     let result = wait_for_action_completion(
@@ -2277,6 +3122,7 @@ fn open_command_pane_in_place_of_pane_id(
             context,
         )),
         use_terminal_title,
+        notify: false,
     };
     let run_cmd = TerminalAction::RunCommand(run_command_action.into());
 
@@ -2289,6 +3135,7 @@ fn open_command_pane_in_place_of_pane_id(
             close_replaced_pane,
             ClientTabIndexOrPaneId::PaneId(pane_id_to_replace.into()),
             Some(NotificationEnd::new(completion_tx)),
+            None,
         ));
 
     let result = wait_for_action_completion(
@@ -2330,6 +3177,7 @@ fn open_edit_pane_in_place_of_pane_id(
         close_replaced_pane,
         ClientTabIndexOrPaneId::PaneId(pane_id_to_replace.into()),
         Some(NotificationEnd::new(completion_tx)),
+        None,
     );
     let _ = env.senders.send_to_pty(pty_instr);
 
@@ -2373,6 +3221,7 @@ fn open_command_pane(
             context,
         )),
         use_terminal_title,
+        notify: false,
     };
     let action = Action::NewTiledPane {
         direction,
@@ -2426,6 +3275,7 @@ fn open_command_pane_near_plugin(
             context,
         )),
         use_terminal_title,
+        notify: false,
     };
     let run_cmd = TerminalAction::RunCommand(run_command_action.into());
 
@@ -2443,6 +3293,7 @@ fn open_command_pane_near_plugin(
         ClientTabIndexOrPaneId::PaneId(PaneId::Plugin(self_pane_id(env))),
         Some(NotificationEnd::new(completion_tx)),
         false, // set_blocking
+        None,
     ));
 
     // Wait for completion
@@ -2487,6 +3338,7 @@ fn open_command_pane_floating(
             context,
         )),
         use_terminal_title,
+        notify: false,
     };
     let action = Action::NewFloatingPane {
         command: Some(run_command_action),
@@ -2542,6 +3394,7 @@ fn open_command_pane_floating_near_plugin(
             context,
         )),
         use_terminal_title,
+        notify: false,
     };
     let run_cmd = TerminalAction::RunCommand(run_command_action.into());
 
@@ -2558,6 +3411,7 @@ fn open_command_pane_floating_near_plugin(
         ClientTabIndexOrPaneId::PaneId(PaneId::Plugin(self_pane_id(env))),
         Some(NotificationEnd::new(completion_tx)),
         false, // set_blocking
+        None,
     ));
 
     // Wait for completion
@@ -2606,6 +3460,7 @@ fn open_command_pane_in_place(
             context,
         )),
         use_terminal_title,
+        notify: false,
     };
     let action = Action::NewInPlacePane {
         command: Some(run_command_action),
@@ -2659,6 +3514,7 @@ fn open_command_pane_background(
             context,
         )),
         use_terminal_title,
+        notify: false,
     };
     let run_cmd = TerminalAction::RunCommand(run_command_action.into());
 
@@ -2672,6 +3528,7 @@ fn open_command_pane_background(
         ClientTabIndexOrPaneId::ClientId(acting_client(env)),
         Some(NotificationEnd::new(completion_tx)),
         false, // set_blocking
+        None,
     ));
 
     // Wait for completion
@@ -2753,7 +3610,7 @@ fn exec_cmd(env: &PluginEnv, mut command_line: Vec<String>) {
 
     // Bail out if we're forbidden to run command
     if !env.plugin._allow_exec_host_cmd {
-        warn!("This plugin isn't allow to run command in host side, skip running this command: '{cmd} {args}'.",
+        log_plugin_warning!("This plugin isn't allow to run command in host side, skip running this command: '{cmd} {args}'.",
         	cmd = command, args = command_line.join(" "));
         return;
     }
@@ -2774,7 +3631,7 @@ fn run_command(
     context: BTreeMap<String, String>,
 ) {
     if command_line.is_empty() {
-        log::error!("Command cannot be empty");
+        log_plugin_error!("Command cannot be empty");
     } else {
         let command = command_line.remove(0);
         let cwd = translate_plugin_path(env, cwd);
@@ -2893,6 +3750,60 @@ fn show_pane_with_id(
     }
 }
 
+fn prompt(env: &PluginEnv, request_id: u64, request: PromptRequest) {
+    let caller = PromptCaller {
+        plugin_id: env.plugin_id,
+        client_id: env.client_id,
+        request_id,
+    };
+    let instruction = prompt_instruction(caller, acting_client(env), self_pane_id(env), request);
+    env.senders
+        .send_to_plugin(instruction)
+        .with_context(|| format!("failed to send a prompt request"))
+        .non_fatal();
+}
+
+fn prompt_instruction(
+    caller: PromptCaller,
+    owner_client_id: ClientId,
+    caller_pane_plugin_id: PluginId,
+    request: PromptRequest,
+) -> PluginInstruction {
+    match request.check() {
+        Ok(()) => PluginInstruction::PromptRequest {
+            caller,
+            owner_client_id,
+            caller_pane_id: Some(PaneId::Plugin(caller_pane_plugin_id)),
+            request,
+        },
+        Err(error) => {
+            PluginInstruction::Update(vec![caller.result_event(PromptResult::Error(error))])
+        },
+    }
+}
+
+fn may_reply_to_prompt(location: &RunPluginLocation) -> bool {
+    matches!(location, RunPluginLocation::Zellij(tag) if tag.to_string() == zellij_utils::prompt::PROMPT_PLUGIN_ALIAS)
+}
+
+fn reply_to_prompt(env: &PluginEnv, request_id: u64, result: PromptResult) {
+    if !may_reply_to_prompt(&env.plugin.location) {
+        log_plugin_warning!(
+            "Ignoring a prompt reply from {}: only the prompt plugin can answer prompts",
+            env.plugin.location.display()
+        );
+        return;
+    }
+    env.senders
+        .send_to_plugin(PluginInstruction::PromptReplied {
+            prompt_plugin_id: env.plugin_id,
+            request_id,
+            result,
+        })
+        .with_context(|| format!("failed to send a prompt reply"))
+        .non_fatal();
+}
+
 fn close_self(env: &PluginEnv) {
     env.senders
         .send_to_screen(ScreenInstruction::ClosePane(
@@ -2920,6 +3831,231 @@ fn reconfigure(env: &PluginEnv, new_config: String, write_config_to_disk: bool) 
         })
         .with_context(err_context)?;
     Ok(())
+}
+
+fn read_config(env: &PluginEnv) {
+    let client_id = acting_client(env);
+    let (response_sender, response_receiver) = crossbeam::channel::bounded(1);
+    let snapshot = match env.senders.send_to_server(ServerInstruction::ReadConfig {
+        client_id,
+        response_channel: response_sender,
+    }) {
+        Ok(()) => response_receiver
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|e| {
+                log_plugin_error!("Failed to read config: {:?}", e);
+                ConfigSnapshot::default()
+            }),
+        Err(e) => {
+            log_plugin_error!("Failed to request config: {:?}", e);
+            ConfigSnapshot::default()
+        },
+    };
+    let response: ProtobufReadConfigResponse = snapshot.into();
+    wasi_write_object(env, &response.encode_to_vec())
+        .with_context(|| format!("failed to send config to plugin {}", env.name()))
+        .non_fatal();
+}
+
+fn save_keybinds_as_preset(env: &PluginEnv, new_name: String) {
+    use zellij_utils::plugin_api::plugin_command::copy_keybind_preset_response::Result as CopyResult;
+    let client_id = acting_client(env);
+    let (response_sender, response_receiver) = crossbeam::channel::bounded(1);
+    let result = match env
+        .senders
+        .send_to_server(ServerInstruction::SaveKeybindsAsPreset {
+            client_id,
+            new_name,
+            response_channel: response_sender,
+        }) {
+        Ok(()) => response_receiver
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|e| Err(format!("Failed to save the preset: {:?}", e))),
+        Err(e) => Err(format!("Failed to save the preset: {:?}", e)),
+    };
+    let response = ProtobufCopyKeybindPresetResponse {
+        result: Some(match result {
+            Ok(new_name) => CopyResult::NewName(new_name),
+            Err(error) => CopyResult::Error(answering_error(error)),
+        }),
+    };
+    wasi_write_object(env, &response.encode_to_vec())
+        .with_context(|| format!("failed to send save result to plugin {}", env.name()))
+        .non_fatal();
+}
+
+fn write_theme_file(
+    env: &PluginEnv,
+    name: String,
+    copy_from: Option<String>,
+    colours: Vec<String>,
+) {
+    use zellij_utils::plugin_api::plugin_command::write_theme_file_response::Result as WriteResult;
+    let client_id = acting_client(env);
+    let (response_sender, response_receiver) = crossbeam::channel::bounded(1);
+    let result = match env
+        .senders
+        .send_to_server(ServerInstruction::WriteThemeFile {
+            client_id,
+            name,
+            copy_from,
+            colours,
+            response_channel: response_sender,
+        }) {
+        Ok(()) => response_receiver
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|e| Err(format!("Failed to write the theme file: {:?}", e))),
+        Err(e) => Err(format!("Failed to write the theme file: {:?}", e)),
+    };
+    let response = ProtobufWriteThemeFileResponse {
+        result: Some(match result {
+            Ok(path) => WriteResult::Path(path),
+            Err(error) => WriteResult::Error(answering_error(error)),
+        }),
+    };
+    wasi_write_object(env, &response.encode_to_vec())
+        .with_context(|| format!("failed to send theme file result to plugin {}", env.name()))
+        .non_fatal();
+}
+
+fn delete_theme_file(env: &PluginEnv, name: String) {
+    use zellij_utils::plugin_api::plugin_command::write_theme_file_response::Result as WriteResult;
+    let client_id = acting_client(env);
+    let (response_sender, response_receiver) = crossbeam::channel::bounded(1);
+    let result = match env
+        .senders
+        .send_to_server(ServerInstruction::DeleteThemeFile {
+            client_id,
+            name,
+            response_channel: response_sender,
+        }) {
+        Ok(()) => response_receiver
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|e| Err(format!("Failed to delete the theme: {:?}", e))),
+        Err(e) => Err(format!("Failed to delete the theme: {:?}", e)),
+    };
+    let response = ProtobufWriteThemeFileResponse {
+        result: Some(match result {
+            Ok(path) => WriteResult::Path(path),
+            Err(error) => WriteResult::Error(answering_error(error)),
+        }),
+    };
+    wasi_write_object(env, &response.encode_to_vec())
+        .with_context(|| {
+            format!(
+                "failed to send theme deletion result to plugin {}",
+                env.name()
+            )
+        })
+        .non_fatal();
+}
+
+fn copy_keybind_preset(env: &PluginEnv, preset: String, new_name: String) {
+    use zellij_utils::plugin_api::plugin_command::copy_keybind_preset_response::Result as CopyResult;
+    let client_id = acting_client(env);
+    let (response_sender, response_receiver) = crossbeam::channel::bounded(1);
+    let result = match env
+        .senders
+        .send_to_server(ServerInstruction::CopyKeybindPreset {
+            client_id,
+            preset,
+            new_name,
+            response_channel: response_sender,
+        }) {
+        Ok(()) => response_receiver
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|e| Err(format!("Failed to copy the preset: {:?}", e))),
+        Err(e) => Err(format!("Failed to copy the preset: {:?}", e)),
+    };
+    let response = ProtobufCopyKeybindPresetResponse {
+        result: Some(match result {
+            Ok(new_name) => CopyResult::NewName(new_name),
+            Err(error) => CopyResult::Error(answering_error(error)),
+        }),
+    };
+    wasi_write_object(env, &response.encode_to_vec())
+        .with_context(|| format!("failed to send copy result to plugin {}", env.name()))
+        .non_fatal();
+}
+
+fn revert_config(env: &PluginEnv, key: Option<SettingKey>) {
+    let client_id = acting_client(env);
+    env.senders
+        .send_to_server(ServerInstruction::RevertConfig { client_id, key })
+        .with_context(|| "Failed to revert config")
+        .non_fatal();
+}
+
+fn unset_config_setting(env: &PluginEnv, key: SettingKey) {
+    let client_id = acting_client(env);
+    env.senders
+        .send_to_server(ServerInstruction::UnsetConfigSetting { client_id, key })
+        .with_context(|| "Failed to unset config setting")
+        .non_fatal();
+}
+
+fn save_config(env: &PluginEnv) {
+    let client_id = acting_client(env);
+    env.senders
+        .send_to_server(ServerInstruction::SaveConfig { client_id })
+        .with_context(|| "Failed to save config")
+        .non_fatal();
+}
+
+fn overwrite_config_file(env: &PluginEnv) {
+    let client_id = acting_client(env);
+    env.senders
+        .send_to_server(ServerInstruction::OverwriteConfigFile { client_id })
+        .with_context(|| "Failed to overwrite the config file")
+        .non_fatal();
+}
+
+fn reload_config_file(env: &PluginEnv) {
+    let client_id = acting_client(env);
+    env.senders
+        .send_to_server(ServerInstruction::ReloadConfigFile { client_id })
+        .with_context(|| "Failed to reload the config file")
+        .non_fatal();
+}
+
+fn replace_config_blocks(env: &PluginEnv, config: String) {
+    let client_id = acting_client(env);
+    env.senders
+        .send_to_server(ServerInstruction::ReplaceConfigBlocks { client_id, config })
+        .with_context(|| "Failed to replace config blocks")
+        .non_fatal();
+}
+
+fn reset_keys(
+    env: &PluginEnv,
+    keys: Vec<(InputMode, KeyWithModifier)>,
+    write_config_to_disk: bool,
+) {
+    let client_id = acting_client(env);
+    env.senders
+        .send_to_server(ServerInstruction::ResetKeys {
+            client_id,
+            keys,
+            write_config_to_disk,
+        })
+        .with_context(|| "Failed to reset keys")
+        .non_fatal();
+}
+
+fn reset_mousebinds(
+    env: &PluginEnv,
+    triggers: Vec<(InputMode, MouseTrigger)>,
+    write_config_to_disk: bool,
+) {
+    let client_id = acting_client(env);
+    env.senders
+        .send_to_server(ServerInstruction::ResetMousebinds {
+            client_id,
+            triggers,
+            write_config_to_disk,
+        })
+        .with_context(|| "Failed to reset mouse bindings")
+        .non_fatal();
 }
 
 fn rebind_keys(
@@ -3185,6 +4321,7 @@ fn switch_session(
     pane_id: Option<(u32, bool)>,
     layout: Option<LayoutInfo>,
     cwd: Option<PathBuf>,
+    switch_context: Option<zellij_utils::session_history::SwitchContext>,
 ) -> Result<()> {
     // pane_id is (id, is_plugin)
     let err_context = || format!("Failed to switch session");
@@ -3203,7 +4340,7 @@ fn switch_session(
         .map(|s| s.contains('/'))
         .unwrap_or(false)
     {
-        log::error!("Session names cannot contain \'/\'");
+        log_plugin_error!("Session names cannot contain \'/\'");
     } else {
         let client_id = acting_client(env);
         let tab_position = tab_position.map(|p| p + 1); // ¯\_()_/¯
@@ -3216,6 +4353,13 @@ fn switch_session(
             pane_id,
             layout,
             cwd,
+            switch_context: switch_context.and_then(|c| {
+                zellij_utils::session_history::SwitchContext::from_plugin_request(
+                    c.startup_card,
+                    c.disconnect_others,
+                )
+            }),
+            remote_url: None,
         };
         env.senders
             .send_to_server(ServerInstruction::SwitchSession(
@@ -3230,50 +4374,49 @@ fn switch_session(
     Ok(())
 }
 
+fn notify_session_index_changed(env: &PluginEnv) {
+    let _ = env
+        .senders
+        .send_to_background_jobs(BackgroundJob::SessionSuggestions(
+            SessionSuggestionsJob::IndexChanged,
+        ));
+}
+
+fn delete_session_index_row(session_name: &str) {
+    if let Ok(index) = zellij_utils::session_index::SessionIndex::open_default() {
+        let _ = index.delete(session_name);
+    }
+}
+
 fn delete_dead_session(session_name: String) -> Result<()> {
-    std::fs::remove_dir_all(&*ZELLIJ_SESSION_INFO_CACHE_DIR.join(&session_name))
+    // The cache folder is keyed by session id; resolve the name (falling back to
+    // treating the argument as the id, e.g. when called with an id directly).
+    let id = zellij_utils::sessions::resolve_session_id(&session_name)
+        .unwrap_or_else(|| session_name.clone());
+    validate_session_folder_name(&id).map_err(|e| anyhow!(e))?;
+    // The session index is keyed by display name, which differs from the argument
+    // when called with an id.
+    let display_name = zellij_utils::sessions::display_name_for_session_id(&id);
+    delete_session_index_row(&display_name);
+    std::fs::remove_dir_all(&*ZELLIJ_SESSION_INFO_CACHE_DIR.join(&id))
         .with_context(|| format!("Failed to delete dead session: {:?}", &session_name))
 }
 
 fn delete_all_dead_sessions() -> Result<()> {
-    use zellij_utils::consts::is_ipc_socket;
-    let mut live_sessions = vec![];
-    if let Ok(files) = std::fs::read_dir(&*ZELLIJ_SOCK_DIR) {
-        files.for_each(|file| {
-            if let Ok(file) = file {
-                if let Ok(file_name) = file.file_name().into_string() {
-                    if is_ipc_socket(&file.file_type().unwrap()) {
-                        live_sessions.push(file_name);
-                    }
-                }
-            }
-        });
-    }
-    let dead_sessions: Vec<String> = match std::fs::read_dir(&*ZELLIJ_SESSION_INFO_CACHE_DIR) {
-        Ok(files_in_session_info_folder) => {
-            let files_that_are_folders = files_in_session_info_folder
-                .filter_map(|f| f.ok().map(|f| f.path()))
-                .filter(|f| f.is_dir());
-            files_that_are_folders
-                .filter_map(|folder_name| {
-                    let session_name = folder_name.file_name()?.to_str()?.to_owned();
-                    if live_sessions.contains(&session_name) {
-                        // this is not a dead session...
-                        return None;
-                    }
-                    Some(session_name)
-                })
-                .collect()
-        },
+    let index = match zellij_utils::session_index::SessionIndex::open_default() {
+        Ok(index) => Some(index),
         Err(e) => {
-            log::error!("Failed to read session info cache dir: {:?}", e);
-            vec![]
+            log_plugin_error!("Failed to open the session index: {}", e);
+            None
         },
     };
-    for session in dead_sessions {
-        delete_dead_session(session)?;
-    }
-    Ok(())
+    zellij_utils::session_index::delete_dead_sessions_in(
+        &ZELLIJ_SOCK_DIR,
+        &ZELLIJ_SESSION_INFO_CACHE_DIR,
+        index.as_ref(),
+    )
+    .map(|_| ())
+    .map_err(|e| anyhow!(e))
 }
 
 fn edit_scrollback(env: &PluginEnv) {
@@ -3429,7 +4572,7 @@ fn get_nested_session_keybinds(env: &PluginEnv, pane_id: PaneId) {
         Ok(protobuf_response) => {
             let _ = wasi_write_object(env, &protobuf_response.encode_to_vec());
         },
-        Err(e) => log::error!("failed to encode nested session keybindings: {}", e),
+        Err(e) => log_plugin_error!("failed to encode nested session keybindings: {}", e),
     }
 }
 
@@ -3442,6 +4585,11 @@ fn toggle_pane_frames(env: &PluginEnv) {
 fn set_pane_frame_style(env: &PluginEnv, pane_frame_style: PaneFrameStyle) {
     let error_msg = || format!("failed to set pane frame style in plugin {}", env.name());
     let action = Action::SetPaneFrameStyle(pane_frame_style);
+    apply_action!(action, error_msg, env);
+}
+
+fn apply_bars_action(env: &PluginEnv, action: Action) {
+    let error_msg = || format!("failed to change hidden bars in plugin {}", env.name());
     apply_action!(action, error_msg, env);
 }
 
@@ -3507,7 +4655,9 @@ fn undo_rename_tab(env: &PluginEnv) {
 
 fn quit_zellij(env: &PluginEnv) {
     let error_msg = || format!("failed to quit zellij in plugin {}", env.name());
-    let action = Action::Quit;
+    let action = Action::SkipConfirm {
+        action: Box::new(Action::Quit),
+    };
     apply_action!(action, error_msg, env);
 }
 
@@ -3670,14 +4820,10 @@ fn rename_tab(env: &PluginEnv, tab_index: u32, new_name: &str) {
 
 fn rename_session(env: &PluginEnv, new_session_name: String) {
     let error_msg = || format!("failed to rename session in plugin {}", env.name());
-    if new_session_name.contains('/') {
-        log::error!("Session names cannot contain \'/\'");
-    } else {
-        let action = Action::RenameSession {
-            name: new_session_name,
-        };
-        apply_action!(action, error_msg, env);
-    }
+    let action = Action::RenameSession {
+        name: new_session_name,
+    };
+    apply_action!(action, error_msg, env);
 }
 
 fn disconnect_other_clients(env: &PluginEnv) {
@@ -3685,38 +4831,18 @@ fn disconnect_other_clients(env: &PluginEnv) {
         .senders
         .send_to_server(ServerInstruction::DisconnectAllClientsExcept(
             acting_client(env),
+            zellij_utils::ipc::ExitReason::KickedByHost,
         ))
         .context("failed to send disconnect other clients instruction");
 }
 
 fn kill_sessions(session_names: Vec<String>) {
     for session_name in session_names {
-        let path = &*ZELLIJ_SOCK_DIR.join(&session_name);
-        match ipc_connect(path) {
-            Ok(stream) => {
-                #[cfg(windows)]
-                {
-                    use zellij_utils::consts::ipc_connect_reply;
-                    use zellij_utils::ipc::{IpcReceiverWithContext, ServerToClientMsg};
-                    let reply = ipc_connect_reply(path);
-                    let _ = IpcSenderWithContext::<ClientToServerMsg>::new(stream)
-                        .send_client_msg(ClientToServerMsg::KillSession);
-                    if let Ok(reply_stream) = reply {
-                        let mut receiver: IpcReceiverWithContext<ServerToClientMsg> =
-                            IpcReceiverWithContext::new(reply_stream);
-                        let _ = receiver.recv_server_msg();
-                    }
-                }
-                #[cfg(not(windows))]
-                {
-                    let _ = IpcSenderWithContext::<ClientToServerMsg>::new(stream)
-                        .send_client_msg(ClientToServerMsg::KillSession);
-                }
-            },
-            Err(e) => {
-                log::error!("Failed to kill session {}: {:?}", session_name, e);
-            },
-        };
+        let resolved = zellij_utils::sessions::resolve_session_socket_path(&session_name)
+            .unwrap_or_else(|| ZELLIJ_SOCK_DIR.join(&session_name));
+        if let Err(e) = zellij_utils::sessions::send_kill_session(&resolved) {
+            log_plugin_error!("Failed to kill session {}: {:?}", session_name, e);
+        }
     }
 }
 
@@ -3734,7 +4860,8 @@ fn kill_sessions_and_reply(env: &PluginEnv, session_names: Vec<String>) {
     let result: Result<(), String> = runtime.block_on(async {
         let mut set: JoinSet<(String, std::io::Result<()>)> = JoinSet::new();
         for name in session_names {
-            let path = ZELLIJ_SOCK_DIR.join(&name);
+            let path = zellij_utils::sessions::resolve_session_socket_path(&name)
+                .unwrap_or_else(|| ZELLIJ_SOCK_DIR.join(&name));
             set.spawn(async move {
                 let res = zellij_utils::ipc::async_send_kill_and_await(&path).await;
                 (name, res)
@@ -3771,7 +4898,7 @@ fn kill_sessions_and_reply(env: &PluginEnv, session_names: Vec<String>) {
     });
     let response = match result {
         Ok(()) => KillSessionsResponse::Ok,
-        Err(e) => KillSessionsResponse::Err(e),
+        Err(e) => KillSessionsResponse::Err(answering_error(e)),
     };
     let protobuf_response = ProtobufKillSessionsResponse::from(response);
     wasi_write_object(env, &protobuf_response.encode_to_vec())
@@ -3780,14 +4907,23 @@ fn kill_sessions_and_reply(env: &PluginEnv, session_names: Vec<String>) {
 }
 
 fn delete_dead_session_and_reply(env: &PluginEnv, session_name: String) {
-    let response =
-        match std::fs::remove_dir_all(&*ZELLIJ_SESSION_INFO_CACHE_DIR.join(&session_name)) {
-            Ok(()) => DeleteDeadSessionResponse::Ok,
-            Err(e) => DeleteDeadSessionResponse::Err(format!(
-                "Failed to delete dead session {}: {}",
-                session_name, e
-            )),
-        };
+    // Cache folder is keyed by session id; resolve the display name.
+    let id = zellij_utils::sessions::resolve_session_id(&session_name)
+        .unwrap_or_else(|| session_name.clone());
+    let response = match validate_session_folder_name(&id) {
+        Err(e) => DeleteDeadSessionResponse::Err(answering_error(e)),
+        Ok(()) => {
+            delete_session_index_row(&session_name);
+            notify_session_index_changed(env);
+            match std::fs::remove_dir_all(&*ZELLIJ_SESSION_INFO_CACHE_DIR.join(&id)) {
+                Ok(()) => DeleteDeadSessionResponse::Ok,
+                Err(e) => DeleteDeadSessionResponse::Err(answering_error(format!(
+                    "Failed to delete dead session {}: {}",
+                    session_name, e
+                ))),
+            }
+        },
+    };
     let protobuf_response = ProtobufDeleteDeadSessionResponse::from(response);
     wasi_write_object(env, &protobuf_response.encode_to_vec())
         .with_context(|| "failed to write delete_dead_session response".to_string())
@@ -3809,7 +4945,7 @@ fn delete_all_dead_sessions_and_reply(env: &PluginEnv) {
     });
     let response = match result {
         Ok(()) => DeleteAllDeadSessionsResponse::Ok,
-        Err(e) => DeleteAllDeadSessionsResponse::Err(e),
+        Err(e) => DeleteAllDeadSessionsResponse::Err(answering_error(e)),
     };
     let protobuf_response = ProtobufDeleteAllDeadSessionsResponse::from(response);
     wasi_write_object(env, &protobuf_response.encode_to_vec())
@@ -3843,10 +4979,9 @@ fn dump_session_layout(env: &PluginEnv, tab_index: Option<usize>) {
 
     if let Err(e) = send_result {
         let error_response = ProtobufDumpSessionLayoutResponse {
-            result: Some(dump_session_layout_response::Result::Error(format!(
-                "Failed to send dump layout request: {}",
-                e
-            ))),
+            result: Some(dump_session_layout_response::Result::Error(
+                answering_error(format!("Failed to send dump layout request: {}", e)),
+            )),
             metadata: None,
         };
         let _ = wasi_write_object(env, &error_response.encode_to_vec());
@@ -3859,10 +4994,9 @@ fn dump_session_layout(env: &PluginEnv, tab_index: Option<usize>) {
             Ok(resp) => resp,
             Err(e) => {
                 let error_response = ProtobufDumpSessionLayoutResponse {
-                    result: Some(dump_session_layout_response::Result::Error(format!(
-                        "Timeout waiting for session layout: {}",
-                        e
-                    ))),
+                    result: Some(dump_session_layout_response::Result::Error(
+                        answering_error(format!("Timeout waiting for session layout: {}", e)),
+                    )),
                     metadata: None,
                 };
                 let _ = wasi_write_object(env, &error_response.encode_to_vec());
@@ -3876,7 +5010,7 @@ fn dump_session_layout(env: &PluginEnv, tab_index: Option<usize>) {
         .and_then(|metadata| match metadata.try_into() {
             Ok(pb) => Some(pb),
             Err(e) => {
-                log::error!("Failed to convert LayoutMetadata to protobuf: {}", e);
+                log_plugin_error!("Failed to convert LayoutMetadata to protobuf: {}", e);
                 None
             },
         });
@@ -3890,7 +5024,9 @@ fn dump_session_layout(env: &PluginEnv, tab_index: Option<usize>) {
             metadata: protobuf_metadata,
         },
         Err(error) => ProtobufDumpSessionLayoutResponse {
-            result: Some(dump_session_layout_response::Result::Error(error)),
+            result: Some(dump_session_layout_response::Result::Error(
+                answering_error(error),
+            )),
             metadata: None,
         },
     };
@@ -4079,11 +5215,24 @@ fn get_pane_info(env: &PluginEnv, pane_id: zellij_utils::data::PaneId) {
     // Block waiting for response with 100ms timeout
     let pane_info = match response_receiver.recv_timeout(Duration::from_millis(100)) {
         Ok(Some(pane_info)) => {
+            let mut redacted =
+                zellij_utils::data::Event::PaneUpdate(zellij_utils::data::PaneManifest {
+                    panes: [(0, vec![pane_info])].into_iter().collect(),
+                });
+            crate::plugins::wasm_bridge::redact_event_for_plugin(env, &mut redacted);
+            let pane_info = match redacted {
+                zellij_utils::data::Event::PaneUpdate(mut manifest) => manifest
+                    .panes
+                    .remove(&0)
+                    .and_then(|mut infos| infos.pop())
+                    .unwrap_or_default(),
+                _ => Default::default(),
+            };
             // Convert PaneInfo to ProtobufPaneInfo
             match pane_info.try_into() {
                 Ok(protobuf_pane_info) => Some(protobuf_pane_info),
                 Err(e) => {
-                    log::error!(
+                    log_plugin_error!(
                         "Failed to convert PaneInfo to protobuf for pane {:?}: {}",
                         pane_id,
                         e
@@ -4094,7 +5243,7 @@ fn get_pane_info(env: &PluginEnv, pane_id: zellij_utils::data::PaneId) {
         },
         Ok(None) => None, // Pane not found
         Err(RecvTimeoutError::Timeout) => {
-            log::error!(
+            log_plugin_error!(
                 "GetPaneInfo timed out for pane {:?} from plugin {}",
                 pane_id,
                 env.plugin_id
@@ -4102,7 +5251,7 @@ fn get_pane_info(env: &PluginEnv, pane_id: zellij_utils::data::PaneId) {
             None
         },
         Err(RecvTimeoutError::Disconnected) => {
-            log::error!(
+            log_plugin_error!(
                 "GetPaneInfo channel disconnected for plugin {}",
                 env.plugin_id
             );
@@ -4145,7 +5294,7 @@ fn get_tab_info(env: &PluginEnv, tab_id: usize) {
             match tab_info.try_into() {
                 Ok(protobuf_tab_info) => Some(protobuf_tab_info),
                 Err(e) => {
-                    log::error!(
+                    log_plugin_error!(
                         "Failed to convert TabInfo to protobuf for tab {}: {}",
                         tab_id,
                         e
@@ -4156,7 +5305,7 @@ fn get_tab_info(env: &PluginEnv, tab_id: usize) {
         },
         Ok(None) => None, // Tab not found
         Err(RecvTimeoutError::Timeout) => {
-            log::error!(
+            log_plugin_error!(
                 "GetTabInfo timed out for tab {} from plugin {}",
                 tab_id,
                 env.plugin_id
@@ -4164,7 +5313,7 @@ fn get_tab_info(env: &PluginEnv, tab_id: usize) {
             None
         },
         Err(RecvTimeoutError::Disconnected) => {
-            log::error!(
+            log_plugin_error!(
                 "GetTabInfo channel disconnected for plugin {}",
                 env.plugin_id
             );
@@ -4183,6 +5332,16 @@ fn list_clients(env: &PluginEnv) {
             acting_client(env),
         ))
     });
+}
+
+fn request_diagnostics(env: &PluginEnv, request: DiagnosticsRequest) {
+    let reply_to = DiagnosticsReplyTo::Plugin {
+        plugin_id: env.plugin_id,
+        client_id: acting_client(env),
+    };
+    if let Some(sender) = env.senders.to_screen.as_ref() {
+        let _ = sender.send(ScreenInstruction::RequestDiagnostics(request, reply_to));
+    }
 }
 
 fn change_host_folder(env: &PluginEnv, new_host_folder: PathBuf) {
@@ -4220,6 +5379,7 @@ fn change_floating_panes_coordinates(
         .senders
         .send_to_screen(ScreenInstruction::ChangeFloatingPanesCoordinates(
             pane_ids_and_coordinates,
+            false,
             None,
         ));
 }
@@ -4256,7 +5416,7 @@ fn set_pane_color(env: &PluginEnv, pane_id: PaneId, fg: Option<String>, bg: Opti
 
 fn scan_host_folder(env: &PluginEnv, folder_to_scan: PathBuf) {
     if !folder_to_scan.starts_with("/host") {
-        log::error!(
+        log_plugin_error!(
             "Can only scan files in the /host filesystem, found: {}",
             folder_to_scan.display()
         );
@@ -4270,7 +5430,7 @@ fn scan_host_folder(env: &PluginEnv, folder_to_scan: PathBuf) {
     match folder_to_scan.canonicalize() {
         Ok(folder_to_scan) => {
             if !folder_to_scan.starts_with(&plugin_host_folder) {
-                log::error!(
+                log_plugin_error!(
                     "Can only scan files in the plugin filesystem: {}, found: {}",
                     plugin_host_folder.display(),
                     folder_to_scan.display()
@@ -4311,12 +5471,12 @@ fn scan_host_folder(env: &PluginEnv, folder_to_scan: PathBuf) {
                     });
                 },
                 Err(e) => {
-                    log::error!("Failed to read folder {}: {e}", folder_to_scan.display());
+                    log_plugin_error!("Failed to read folder {}: {e}", folder_to_scan.display());
                 },
             }
         },
         Err(e) => {
-            log::error!(
+            log_plugin_error!(
                 "Failed to canonicalize path {folder_to_scan:?} when scanning folder: {:?}",
                 e
             );
@@ -4326,7 +5486,7 @@ fn scan_host_folder(env: &PluginEnv, folder_to_scan: PathBuf) {
 
 #[cfg(not(windows))]
 fn list_windows_volumes(_env: &PluginEnv) {
-    log::error!("ListWindowsVolumes is only supported on Windows");
+    log_plugin_error!("ListWindowsVolumes is only supported on Windows");
 }
 
 fn set_soft_keyboard(env: &PluginEnv, on: bool) {
@@ -4451,41 +5611,49 @@ fn get_pane_scrollback(env: &PluginEnv, pane_id: PaneId, get_full_scrollback: bo
     let (response_sender, response_receiver) = crossbeam::channel::bounded(1);
 
     // Send request to screen thread
-    env.senders
-        .send_to_screen(ScreenInstruction::GetPaneScrollback {
-            pane_id,
-            client_id: acting_client(env),
-            get_full_scrollback,
-            response_channel: response_sender,
-        })
-        .with_context(err_context)
-        .non_fatal();
+    let sent = request_sent(
+        env.senders
+            .send_to_screen(ScreenInstruction::GetPaneScrollback {
+                pane_id,
+                client_id: acting_client(env),
+                get_full_scrollback,
+                response_channel: response_sender,
+            })
+            .with_context(err_context),
+    );
 
     // Block waiting for response with 5 second timeout
-    let response = match response_receiver.recv_timeout(Duration::from_secs(5)) {
-        Ok(response) => response,
-        Err(RecvTimeoutError::Timeout) => {
-            log::error!(
-                "GetPaneScrollback timed out after 5s for plugin {} requesting pane {:?}",
-                env.plugin_id,
-                pane_id
-            );
-            PaneScrollbackResponse::Err(format!(
-                "Timeout retrieving scrollback for pane {:?}",
-                pane_id
-            ))
-        },
-        Err(RecvTimeoutError::Disconnected) => {
-            log::error!(
-                "GetPaneScrollback channel disconnected for plugin {} requesting pane {:?}",
-                env.plugin_id,
-                pane_id
-            );
-            PaneScrollbackResponse::Err(format!(
-                "Channel disconnected while retrieving scrollback for pane {:?}",
-                pane_id
-            ))
-        },
+    let response = if !sent {
+        PaneScrollbackResponse::Err(format!(
+            "Failed to request scrollback for pane {:?}",
+            pane_id
+        ))
+    } else {
+        match response_receiver.recv_timeout(Duration::from_secs(5)) {
+            Ok(response) => answered(response),
+            Err(RecvTimeoutError::Timeout) => {
+                log_plugin_error!(
+                    "GetPaneScrollback timed out after 5s for plugin {} requesting pane {:?}",
+                    env.plugin_id,
+                    pane_id
+                );
+                PaneScrollbackResponse::Err(format!(
+                    "Timeout retrieving scrollback for pane {:?}",
+                    pane_id
+                ))
+            },
+            Err(RecvTimeoutError::Disconnected) => {
+                log_plugin_error!(
+                    "GetPaneScrollback channel disconnected for plugin {} requesting pane {:?}",
+                    env.plugin_id,
+                    pane_id
+                );
+                PaneScrollbackResponse::Err(format!(
+                    "Channel disconnected while retrieving scrollback for pane {:?}",
+                    pane_id
+                ))
+            },
+        }
     };
 
     // Convert to protobuf and write back to plugin
@@ -4572,36 +5740,41 @@ fn get_pane_pid(env: &PluginEnv, pane_id: PaneId) {
     let (response_sender, response_receiver) = crossbeam::channel::bounded(1);
 
     // Send request directly to PTY thread
-    env.senders
-        .send_to_pty(PtyInstruction::GetPanePid {
-            pane_id,
-            response_channel: response_sender,
-        })
-        .with_context(err_context)
-        .non_fatal();
+    let sent = request_sent(
+        env.senders
+            .send_to_pty(PtyInstruction::GetPanePid {
+                pane_id,
+                response_channel: response_sender,
+            })
+            .with_context(err_context),
+    );
 
     // Block waiting for response with 100ms timeout
-    let response = match response_receiver.recv_timeout(Duration::from_millis(100)) {
-        Ok(response) => response,
-        Err(RecvTimeoutError::Timeout) => {
-            log::error!(
-                "GetPanePid timed out after 5s for plugin {} requesting pane {:?}",
-                env.plugin_id,
-                pane_id
-            );
-            GetPanePidResponse::Err(format!("Timeout retrieving PID for pane {:?}", pane_id))
-        },
-        Err(RecvTimeoutError::Disconnected) => {
-            log::error!(
-                "GetPanePid channel disconnected for plugin {} requesting pane {:?}",
-                env.plugin_id,
-                pane_id
-            );
-            GetPanePidResponse::Err(format!(
-                "Channel disconnected while retrieving PID for pane {:?}",
-                pane_id
-            ))
-        },
+    let response = if !sent {
+        GetPanePidResponse::Err(format!("Failed to request PID for pane {:?}", pane_id))
+    } else {
+        match response_receiver.recv_timeout(Duration::from_millis(100)) {
+            Ok(response) => answered(response),
+            Err(RecvTimeoutError::Timeout) => {
+                log_plugin_error!(
+                    "GetPanePid timed out after 5s for plugin {} requesting pane {:?}",
+                    env.plugin_id,
+                    pane_id
+                );
+                GetPanePidResponse::Err(format!("Timeout retrieving PID for pane {:?}", pane_id))
+            },
+            Err(RecvTimeoutError::Disconnected) => {
+                log_plugin_error!(
+                    "GetPanePid channel disconnected for plugin {} requesting pane {:?}",
+                    env.plugin_id,
+                    pane_id
+                );
+                GetPanePidResponse::Err(format!(
+                    "Channel disconnected while retrieving PID for pane {:?}",
+                    pane_id
+                ))
+            },
+        }
     };
 
     // Encode response and write to plugin's stdin
@@ -4615,8 +5788,14 @@ fn get_pane_pid(env: &PluginEnv, pane_id: PaneId) {
 fn get_pane_running_command(env: &PluginEnv, pane_id: PaneId) {
     let (sender, receiver) = crossbeam::channel::bounded(1);
 
-    send_get_pane_running_command_request(env, pane_id, sender);
-    let response = await_pane_running_command_response(env, pane_id, receiver);
+    let response = if send_get_pane_running_command_request(env, pane_id, sender) {
+        await_pane_running_command_response(env, pane_id, receiver)
+    } else {
+        GetPaneRunningCommandResponse::Err(format!(
+            "Failed to request running command for pane {:?}",
+            pane_id
+        ))
+    };
     write_pane_running_command_response(env, pane_id, response);
 }
 
@@ -4641,6 +5820,7 @@ fn get_session_list(env: &PluginEnv) {
                 .send_to_screen(ScreenInstruction::UpdateSessionInfos(
                     live_sessions_map.clone(),
                     resurrectable_sessions_map.clone(),
+                    Some((env.plugin_id, env.client_id)),
                 ));
 
             let snapshot = SessionListSnapshot {
@@ -4649,7 +5829,9 @@ fn get_session_list(env: &PluginEnv) {
             };
             GetSessionListResponse::Ok(snapshot)
         },
-        None => GetSessionListResponse::Err("Session-scan state not initialized".to_string()),
+        None => GetSessionListResponse::Err(answering_error(
+            "Session-scan state not initialized".to_string(),
+        )),
     };
 
     let protobuf_response = ProtobufGetSessionListResponse::from(response);
@@ -4662,14 +5844,15 @@ fn send_get_pane_running_command_request(
     env: &PluginEnv,
     pane_id: PaneId,
     sender: crossbeam::channel::Sender<GetPaneRunningCommandResponse>,
-) {
-    env.senders
-        .send_to_pty(PtyInstruction::GetPaneRunningCommand {
-            pane_id,
-            response_channel: sender,
-        })
-        .with_context(|| format!("Failed to get running command for pane {:?}", pane_id))
-        .non_fatal();
+) -> bool {
+    request_sent(
+        env.senders
+            .send_to_pty(PtyInstruction::GetPaneRunningCommand {
+                pane_id,
+                response_channel: sender,
+            })
+            .with_context(|| format!("Failed to get running command for pane {:?}", pane_id)),
+    )
 }
 
 fn await_pane_running_command_response(
@@ -4681,9 +5864,9 @@ fn await_pane_running_command_response(
     use std::time::Duration;
 
     match receiver.recv_timeout(Duration::from_millis(100)) {
-        Ok(response) => response,
+        Ok(response) => answered(response),
         Err(RecvTimeoutError::Timeout) => {
-            log::error!(
+            log_plugin_error!(
                 "GetPaneRunningCommand timed out for plugin {} requesting pane {:?}",
                 env.plugin_id,
                 pane_id
@@ -4694,7 +5877,7 @@ fn await_pane_running_command_response(
             ))
         },
         Err(RecvTimeoutError::Disconnected) => {
-            log::error!(
+            log_plugin_error!(
                 "GetPaneRunningCommand channel disconnected for plugin {} requesting pane {:?}",
                 env.plugin_id,
                 pane_id
@@ -4721,8 +5904,11 @@ fn write_pane_running_command_response(
 fn get_pane_cwd(env: &PluginEnv, pane_id: PaneId) {
     let (sender, receiver) = crossbeam::channel::bounded(1);
 
-    send_get_pane_cwd_request(env, pane_id, sender);
-    let response = await_pane_cwd_response(env, pane_id, receiver);
+    let response = if send_get_pane_cwd_request(env, pane_id, sender) {
+        await_pane_cwd_response(env, pane_id, receiver)
+    } else {
+        GetPaneCwdResponse::Err(format!("Failed to request CWD for pane {:?}", pane_id))
+    };
     write_pane_cwd_response(env, pane_id, response);
 }
 
@@ -4730,14 +5916,15 @@ fn send_get_pane_cwd_request(
     env: &PluginEnv,
     pane_id: PaneId,
     sender: crossbeam::channel::Sender<GetPaneCwdResponse>,
-) {
-    env.senders
-        .send_to_pty(PtyInstruction::GetPaneCwd {
-            pane_id,
-            response_channel: sender,
-        })
-        .with_context(|| format!("Failed to get CWD for pane {:?}", pane_id))
-        .non_fatal();
+) -> bool {
+    request_sent(
+        env.senders
+            .send_to_pty(PtyInstruction::GetPaneCwd {
+                pane_id,
+                response_channel: sender,
+            })
+            .with_context(|| format!("Failed to get CWD for pane {:?}", pane_id)),
+    )
 }
 
 fn await_pane_cwd_response(
@@ -4749,9 +5936,9 @@ fn await_pane_cwd_response(
     use std::time::Duration;
 
     match receiver.recv_timeout(Duration::from_millis(100)) {
-        Ok(response) => response,
+        Ok(response) => answered(response),
         Err(RecvTimeoutError::Timeout) => {
-            log::error!(
+            log_plugin_error!(
                 "GetPaneCwd timed out for plugin {} requesting pane {:?}",
                 env.plugin_id,
                 pane_id
@@ -4759,7 +5946,7 @@ fn await_pane_cwd_response(
             GetPaneCwdResponse::Err(format!("Timeout retrieving CWD for pane {:?}", pane_id))
         },
         Err(RecvTimeoutError::Disconnected) => {
-            log::error!(
+            log_plugin_error!(
                 "GetPaneCwd channel disconnected for plugin {} requesting pane {:?}",
                 env.plugin_id,
                 pane_id
@@ -4784,7 +5971,7 @@ fn save_layout(env: &PluginEnv, layout_name: String, layout_kdl: String, overwri
 
     let response = try_save_layout(env, &layout_name, &layout_kdl, overwrite)
         .map(|_| SaveLayoutResponse::Ok(()))
-        .unwrap_or_else(SaveLayoutResponse::Err);
+        .unwrap_or_else(|error| SaveLayoutResponse::Err(answering_error(error)));
 
     // Serialize and send response back to plugin
     let protobuf_response = ProtobufSaveLayoutResponse::from(response);
@@ -4856,7 +6043,7 @@ fn delete_layout(env: &PluginEnv, layout_name: String) {
 
     let response = try_delete_layout(env, &layout_name)
         .map(|_| DeleteLayoutResponse::Ok(()))
-        .unwrap_or_else(|e| DeleteLayoutResponse::Err(e));
+        .unwrap_or_else(|e| DeleteLayoutResponse::Err(answering_error(e)));
 
     let protobuf_response: ProtobufDeleteLayoutResponse = response.into();
     let serialized = protobuf_response.encode_to_vec();
@@ -4875,7 +6062,7 @@ fn rename_layout(env: &PluginEnv, old_layout_name: String, new_layout_name: Stri
 
     let response = try_rename_layout(env, &old_layout_name, &new_layout_name)
         .map(|_| RenameLayoutResponse::Ok(()))
-        .unwrap_or_else(|e| RenameLayoutResponse::Err(e));
+        .unwrap_or_else(|e| RenameLayoutResponse::Err(answering_error(e)));
 
     let protobuf_response: ProtobufRenameLayoutResponse = response.into();
     let serialized = protobuf_response.encode_to_vec();
@@ -4958,7 +6145,7 @@ fn edit_layout(env: &PluginEnv, layout_name: String, context: BTreeMap<String, S
 
     let response = try_edit_layout(env, &layout_name, context)
         .map(|_| EditLayoutResponse::Ok(()))
-        .unwrap_or_else(|e| EditLayoutResponse::Err(e));
+        .unwrap_or_else(|e| EditLayoutResponse::Err(answering_error(e)));
 
     let protobuf_response: ProtobufEditLayoutResponse = response.into();
     let serialized = protobuf_response.encode_to_vec();
@@ -5027,6 +6214,7 @@ fn try_edit_layout(
         None,
         env.default_mode.clone(),
         None,
+        false,
     )
     .map(|_| ())
     .map_err(|e| format!("Failed to route edit action: {:?}", e))
@@ -5132,10 +6320,13 @@ fn toggle_pane_id_fullscreen(env: &PluginEnv, pane_id: PaneId) {
         .send_to_screen(ScreenInstruction::TogglePaneIdFullscreen(pane_id));
 }
 
-fn toggle_pane_embed_or_eject_for_pane_id(env: &PluginEnv, pane_id: PaneId) {
-    let _ = env
-        .senders
-        .send_to_screen(ScreenInstruction::TogglePaneEmbedOrEjectForPaneId(pane_id));
+fn toggle_pane_embed_or_eject_for_pane_id(env: &PluginEnv, pane_id: PaneId, show_and_focus: bool) {
+    let instruction = if show_and_focus {
+        ScreenInstruction::MovePaneBetweenLayersForPaneId(pane_id, Some(acting_client(env)))
+    } else {
+        ScreenInstruction::TogglePaneEmbedOrEjectForPaneId(pane_id)
+    };
+    let _ = env.senders.send_to_screen(instruction);
 }
 
 fn close_tab_with_index(env: &PluginEnv, tab_index: usize) {
@@ -5321,7 +6512,7 @@ fn load_new_plugin(
                     ));
             },
             Err(e) => {
-                log::error!("Failed to load new plugin: {:?}", e);
+                log_plugin_error!("Failed to load new plugin: {:?}", e);
             },
         }
     } else {
@@ -5355,7 +6546,7 @@ fn load_new_plugin(
                 ));
             },
             Err(e) => {
-                log::error!("Failed to load new plugin: {:?}", e);
+                log_plugin_error!("Failed to load new plugin: {:?}", e);
             },
         }
     }
@@ -5364,14 +6555,14 @@ fn load_new_plugin(
 fn start_web_server(env: &PluginEnv) {
     let _ = env
         .senders
-        .send_to_server(ServerInstruction::StartWebServer(acting_client(env)));
+        .send_to_server(ServerInstruction::StartWebServer);
 }
 
 fn stop_web_server(_env: &PluginEnv) {
     #[cfg(feature = "web_server_capability")]
     let _ = shutdown_all_webserver_instances();
     #[cfg(not(feature = "web_server_capability"))]
-    log::error!("This instance of Zellij was compiled without web server capabilities");
+    log_plugin_error!("This instance of Zellij was compiled without web server capabilities");
 }
 
 fn query_web_server_status(env: &PluginEnv) {
@@ -5474,7 +6665,7 @@ fn generate_web_login_token(env: &PluginEnv, token_label: Option<String>, read_o
 
 #[cfg(not(feature = "web_server_capability"))]
 fn generate_web_login_token(env: &PluginEnv, _token_label: Option<String>, _read_only: bool) {
-    log::error!("This version of Zellij was compiled without the web server capabilities!");
+    log_plugin_error!("This version of Zellij was compiled without the web server capabilities!");
     let empty_vec: Vec<&str> = vec![];
     let _ = wasi_write_object(env, &empty_vec);
 }
@@ -5482,9 +6673,16 @@ fn generate_web_login_token(env: &PluginEnv, _token_label: Option<String>, _read
 #[cfg(feature = "web_server_capability")]
 fn revoke_web_login_token(env: &PluginEnv, token_label: String) {
     let serialized = match revoke_token(&token_label) {
-        Ok(true) => RevokeTokenResponse {
-            successfully_revoked: true,
-            error: None,
+        Ok(true) => {
+            zellij_utils::web_server_commands::disconnect_everywhere(
+                zellij_utils::web_server_commands::InstructionForWebServer::DisconnectToken(
+                    token_label.clone(),
+                ),
+            );
+            RevokeTokenResponse {
+                successfully_revoked: true,
+                error: None,
+            }
         },
         Ok(false) => RevokeTokenResponse {
             successfully_revoked: false,
@@ -5500,14 +6698,25 @@ fn revoke_web_login_token(env: &PluginEnv, token_label: String) {
 
 #[cfg(not(feature = "web_server_capability"))]
 fn revoke_web_login_token(env: &PluginEnv, _token_label: String) {
-    log::error!("This version of Zellij was compiled without the web server capabilities!");
+    log_plugin_error!("This version of Zellij was compiled without the web server capabilities!");
     let empty_vec: Vec<&str> = vec![];
     let _ = wasi_write_object(env, &empty_vec);
 }
 
 #[cfg(feature = "web_server_capability")]
 fn revoke_all_web_login_tokens(env: &PluginEnv) {
-    let serialized = match revoke_all_tokens() {
+    let names: Vec<String> = list_tokens()
+        .map(|tokens| tokens.into_iter().map(|t| t.name).collect())
+        .unwrap_or_default();
+    let revoked = revoke_all_tokens();
+    if revoked.is_ok() {
+        for name in names {
+            zellij_utils::web_server_commands::disconnect_everywhere(
+                zellij_utils::web_server_commands::InstructionForWebServer::DisconnectToken(name),
+            );
+        }
+    }
+    let serialized = match revoked {
         Ok(_) => RevokeAllWebTokensResponse {
             successfully_revoked: true,
             error: None,
@@ -5522,7 +6731,7 @@ fn revoke_all_web_login_tokens(env: &PluginEnv) {
 
 #[cfg(not(feature = "web_server_capability"))]
 fn revoke_all_web_login_tokens(env: &PluginEnv) {
-    log::error!("This version of Zellij was compiled without the web server capabilities!");
+    log_plugin_error!("This version of Zellij was compiled without the web server capabilities!");
     let empty_vec: Vec<&str> = vec![];
     let _ = wasi_write_object(env, &empty_vec);
 }
@@ -5544,7 +6753,7 @@ fn rename_web_login_token(env: &PluginEnv, old_name: String, new_name: String) {
 
 #[cfg(not(feature = "web_server_capability"))]
 fn rename_web_login_token(env: &PluginEnv, _old_name: String, _new_name: String) {
-    log::error!("This version of Zellij was compiled without the web server capabilities!");
+    log_plugin_error!("This version of Zellij was compiled without the web server capabilities!");
     let empty_vec: Vec<&str> = vec![];
     let _ = wasi_write_object(env, &empty_vec);
 }
@@ -5570,7 +6779,7 @@ fn list_web_login_tokens(env: &PluginEnv) {
 
 #[cfg(not(feature = "web_server_capability"))]
 fn list_web_login_tokens(env: &PluginEnv) {
-    log::error!("This version of Zellij was compiled without the web server capabilities!");
+    log_plugin_error!("This version of Zellij was compiled without the web server capabilities!");
     let empty_vec: Vec<&str> = vec![];
     let _ = wasi_write_object(env, &empty_vec);
 }
@@ -5585,6 +6794,22 @@ fn set_self_mouse_selection_support(env: &PluginEnv, selection_support: bool) {
             format!(
                 "failed to set plugin {} selectable from plugin {}",
                 selection_support,
+                env.name()
+            )
+        })
+        .non_fatal();
+}
+
+fn set_self_collapsed(env: &PluginEnv, collapsed: bool) {
+    env.senders
+        .send_to_screen(ScreenInstruction::SetPaneCollapsed(
+            PaneId::Plugin(self_pane_id(env)),
+            collapsed,
+        ))
+        .with_context(|| {
+            format!(
+                "failed to set collapsed {} from plugin {}",
+                collapsed,
                 env.name()
             )
         })
@@ -5686,8 +6911,28 @@ fn override_layout(
 // formatted as string from the plugin.
 fn report_panic(env: &PluginEnv, msg: &str) {
     log::error!("PANIC IN PLUGIN!\n\r{}", msg);
+    if env.shared.is_some() {
+        let _ = env
+            .senders
+            .send_to_plugin(PluginInstruction::UnregisterSettingsEntry(env.plugin_id));
+    }
+    // The trap this panic causes ends the call: it's this crash, not
+    // another.
+    env.panic_reported
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    // Recorded once for the instance, however many panes show it, and
+    // gathered with its commands' errors: a plugin can report a panic as
+    // often as it likes.
+    env.error_reports.report(
+        &env.senders,
+        env.plugin_id,
+        zellij_utils::diagnostics::PluginErrorKind::Crashed,
+        None,
+        None,
+        super::error_log::crash_message(msg),
+    );
     for pane_id in crash_pane_ids(env) {
-        handle_plugin_crash(pane_id, msg.to_owned(), env.senders.clone());
+        show_plugin_crash(pane_id, msg.to_owned(), &env.senders);
     }
 }
 
@@ -5731,7 +6976,7 @@ pub fn wasi_read_bytes(plugin_env: &PluginEnv) -> Result<Vec<u8>> {
 }
 
 // TODO: move to permissions?
-fn check_command_permission(
+pub(crate) fn check_command_permission(
     plugin_env: &PluginEnv,
     command: &PluginCommand,
 ) -> (PermissionStatus, Option<PermissionType>) {
@@ -5740,6 +6985,40 @@ fn check_command_permission(
         // there's no use to deny them anything
         return (PermissionStatus::Granted, None);
     }
+    let permission = match required_permission(command) {
+        Some(permission) => permission,
+        None => return (PermissionStatus::Granted, None),
+    };
+
+    let granted = plugin_env.permissions.lock().unwrap().clone();
+    let missing = std::iter::once(permission)
+        .chain(additional_required_permissions(command).iter().copied())
+        .find(|required| {
+            !granted
+                .as_ref()
+                .map(|granted| granted.contains(required))
+                .unwrap_or(false)
+        });
+    match missing {
+        None => (PermissionStatus::Granted, None),
+        Some(missing) => (PermissionStatus::Denied, Some(missing)),
+    }
+}
+
+fn additional_required_permissions(command: &PluginCommand) -> &'static [PermissionType] {
+    match command {
+        PluginCommand::SetLiveView(Some(view)) if view.target.host.is_some() => &[
+            PermissionType::WriteToStdin,
+            PermissionType::ManageRemoteConnections,
+        ],
+        PluginCommand::SetLiveView(..) | PluginCommand::SetLiveViewInput(..) => {
+            &[PermissionType::WriteToStdin]
+        },
+        _ => &[],
+    }
+}
+
+fn required_permission(command: &PluginCommand) -> Option<PermissionType> {
     let permission = match command {
         PluginCommand::OpenFile(..)
         | PluginCommand::OpenFileFloating(..)
@@ -5775,7 +7054,22 @@ fn check_command_permission(
         PluginCommand::Write(..)
         | PluginCommand::WriteChars(..)
         | PluginCommand::WriteToPaneId(..)
-        | PluginCommand::WriteCharsToPaneId(..) => PermissionType::WriteToStdin,
+        | PluginCommand::WriteCharsToPaneId(..)
+        | PluginCommand::WriteToSessionPane { .. }
+        | PluginCommand::SendKeyToSessionPane { .. } => PermissionType::WriteToStdin,
+        PluginCommand::SetLiveView(..) | PluginCommand::SetLiveViewInput(..) => {
+            PermissionType::ReadPaneContents
+        },
+        PluginCommand::MarkSessionPaneSeen { .. }
+        | PluginCommand::MarkAllSeen { .. }
+        | PluginCommand::OpenSessionTerminal(..)
+        | PluginCommand::DesktopIntegration(..)
+        | PluginCommand::ToggleSessionPaneMute { .. }
+        | PluginCommand::ToggleSessionPaneIgnoreOutput { .. }
+        | PluginCommand::ToggleSessionPaneWatch { .. }
+        | PluginCommand::FocusSessionPane { .. }
+        | PluginCommand::RegisterSettingsEntry(..)
+        | PluginCommand::UnregisterSettingsEntry => PermissionType::ChangeApplicationState,
         PluginCommand::CopyToClipboard(..) => PermissionType::WriteToClipboard,
         PluginCommand::SwitchTabTo(..)
         | PluginCommand::SwitchToMode(..)
@@ -5818,6 +7112,9 @@ fn check_command_permission(
         | PluginCommand::TogglePaneIdFullscreen(..)
         | PluginCommand::TogglePaneFrames
         | PluginCommand::SetPaneFrameStyle(..)
+        | PluginCommand::ToggleBars(..)
+        | PluginCommand::HideBars(..)
+        | PluginCommand::ShowBars
         | PluginCommand::ToggleFloatingPanes { .. }
         | PluginCommand::NewPane
         | PluginCommand::TogglePaneEmbedOrEject
@@ -5889,10 +7186,21 @@ fn check_command_permission(
         | PluginCommand::HideFloatingPanes { .. }
         | PluginCommand::SetPaneRegexHighlights(..)
         | PluginCommand::ClearPaneHighlights(..)
-        | PluginCommand::SetSoftKeyboard(..) => PermissionType::ChangeApplicationState,
+        | PluginCommand::SetSoftKeyboard(..)
+        | PluginCommand::OpenContextMenu { .. }
+        | PluginCommand::OpenPluginPopup { .. }
+        | PluginCommand::SetPopupSize { .. }
+        | PluginCommand::SetPopupFocused(..)
+        | PluginCommand::PopupToFloatingPane(..)
+        | PluginCommand::SwitchSessionAndCloseCurrent(..) => PermissionType::ChangeApplicationState,
+        PluginCommand::Prompt { .. } | PluginCommand::ReplyToPrompt { .. } => {
+            PermissionType::OpenTerminalsOrPlugins
+        },
+        PluginCommand::RunContextMenuItem(..) => PermissionType::RunActionsAsUser,
         PluginCommand::UnblockCliPipeInput(..)
         | PluginCommand::BlockCliPipeInput(..)
-        | PluginCommand::CliPipeOutput(..) => PermissionType::ReadCliPipes,
+        | PluginCommand::CliPipeOutput(..)
+        | PluginCommand::SetCliPipeExitCode(..) => PermissionType::ReadCliPipes,
         PluginCommand::MessageToPlugin(..) => PermissionType::MessageAndLaunchOtherPlugins,
         PluginCommand::ListClients
         | PluginCommand::DumpSessionLayout { .. }
@@ -5909,10 +7217,25 @@ fn check_command_permission(
         | PluginCommand::GetPaneInfo(..)
         | PluginCommand::GetTabInfo(..)
         | PluginCommand::GetNestedSessionKeybinds(..)
-        | PluginCommand::GetSessionList => PermissionType::ReadApplicationState,
-        PluginCommand::RebindKeys { .. } | PluginCommand::Reconfigure(..) => {
-            PermissionType::Reconfigure
-        },
+        | PluginCommand::GetSessionList
+        | PluginCommand::GetSessionSuggestions { .. }
+        | PluginCommand::GetSessionPreview { .. }
+        | PluginCommand::GetSavedSessionPreview(..) => PermissionType::ReadApplicationState,
+        PluginCommand::RebindKeys { .. }
+        | PluginCommand::Reconfigure(..)
+        | PluginCommand::ReadConfig
+        | PluginCommand::RevertConfig(..)
+        | PluginCommand::UnsetConfigSetting(..)
+        | PluginCommand::CopyKeybindPreset { .. }
+        | PluginCommand::SaveKeybindsAsPreset { .. }
+        | PluginCommand::WriteThemeFile { .. }
+        | PluginCommand::DeleteThemeFile { .. }
+        | PluginCommand::SaveConfig
+        | PluginCommand::OverwriteConfigFile
+        | PluginCommand::ReloadConfigFile
+        | PluginCommand::ReplaceConfigBlocks(..)
+        | PluginCommand::ResetKeys { .. }
+        | PluginCommand::ResetMousebinds { .. } => PermissionType::Reconfigure,
         PluginCommand::ChangeHostFolder(..) | PluginCommand::ListWindowsVolumes => {
             PermissionType::FullHdAccess
         },
@@ -5926,6 +7249,7 @@ fn check_command_permission(
         | PluginCommand::RenameWebLoginToken(..)
         | PluginCommand::ListWebLoginTokens
         | PluginCommand::StartWebServer => PermissionType::StartWebServer,
+        PluginCommand::RemoteConnections(..) => PermissionType::ManageRemoteConnections,
         PluginCommand::InterceptKeyPresses | PluginCommand::ClearKeyPressesIntercepts => {
             PermissionType::InterceptInput
         },
@@ -5934,16 +7258,197 @@ fn check_command_permission(
         PluginCommand::GetSessionEnvironmentVariables => {
             PermissionType::ReadSessionEnvironmentVariables
         },
+        PluginCommand::RequestDiagnostics(..) => PermissionType::ReadDiagnostics,
         PluginCommand::OpenCommandPaneInNewTab(..) => PermissionType::RunCommands,
         PluginCommand::OpenEditorPaneInNewTab(..) => PermissionType::OpenFiles,
-        _ => return (PermissionStatus::Granted, None),
+        _ => return None,
     };
+    Some(permission)
+}
 
-    if let Some(permissions) = plugin_env.permissions.lock().unwrap().as_ref() {
-        if permissions.contains(&permission) {
-            return (PermissionStatus::Granted, None);
+#[cfg(test)]
+mod prompt_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use zellij_utils::data::Event;
+    use zellij_utils::data::PluginTag;
+
+    fn caller() -> PromptCaller {
+        PromptCaller {
+            plugin_id: 3,
+            client_id: 2,
+            request_id: 9,
         }
     }
 
-    (PermissionStatus::Denied, Some(permission))
+    #[test]
+    fn a_valid_request_opens_a_popup_for_the_acting_user_over_the_caller() {
+        let request = PromptRequest::confirm("Go?");
+        match prompt_instruction(caller(), 5, 4, request.clone()) {
+            PluginInstruction::PromptRequest {
+                caller: instruction_caller,
+                owner_client_id,
+                caller_pane_id,
+                request: instruction_request,
+            } => {
+                assert_eq!(instruction_caller, caller());
+                assert_eq!(owner_client_id, 5);
+                assert_eq!(caller_pane_id, Some(PaneId::Plugin(4)));
+                assert_eq!(instruction_request, request);
+            },
+            other => panic!("unexpected {:?}", other),
+        }
+    }
+
+    #[test]
+    fn an_invalid_request_answers_the_caller_with_an_error_and_opens_nothing() {
+        let request = PromptRequest::number("Port").min(5).max(1);
+        match prompt_instruction(caller(), 5, 4, request) {
+            PluginInstruction::Update(updates) => {
+                assert_eq!(updates.len(), 1);
+                let (plugin_id, client_id, event) = &updates[0];
+                assert_eq!((*plugin_id, *client_id), (Some(3), Some(2)));
+                assert!(matches!(
+                    event,
+                    Event::PromptResult(9, PromptResult::Error(message)) if message.contains("min")
+                ));
+            },
+            other => panic!("unexpected {:?}", other),
+        }
+    }
+
+    #[test]
+    fn a_live_view_of_a_remote_pane_also_needs_permission_to_use_remote_logins() {
+        let view = |host: Option<&str>| {
+            PluginCommand::SetLiveView(Some(zellij_utils::data::LiveView::new(
+                zellij_utils::data::PaneAddress {
+                    host: host.map(|h| zellij_utils::data::HostId(h.to_owned())),
+                    session: "api".to_owned(),
+                    pane_id: zellij_utils::data::PaneId::Terminal(1),
+                },
+                0,
+                0,
+                10,
+                5,
+            )))
+        };
+        assert_eq!(
+            additional_required_permissions(&view(None)),
+            &[PermissionType::WriteToStdin]
+        );
+        assert_eq!(
+            additional_required_permissions(&view(Some("https://box:8082"))),
+            &[
+                PermissionType::WriteToStdin,
+                PermissionType::ManageRemoteConnections
+            ]
+        );
+    }
+
+    #[test]
+    fn only_built_in_plugins_may_change_the_desktop_integration() {
+        assert!(may_change_desktop_integration(&RunPluginLocation::Zellij(
+            PluginTag::new("configuration")
+        )));
+        assert!(!may_change_desktop_integration(&RunPluginLocation::File(
+            PathBuf::from("/tmp/configuration.wasm")
+        )));
+        assert!(!may_change_desktop_integration(&RunPluginLocation::Remote(
+            "https://example.com/configuration.wasm".to_owned()
+        )));
+    }
+
+    #[test]
+    fn prompting_needs_permission_to_open_plugins_and_only_the_prompt_plugin_may_reply() {
+        let request = PluginCommand::Prompt {
+            request_id: 1,
+            request: PromptRequest::confirm("x"),
+        };
+        assert_eq!(
+            required_permission(&request),
+            Some(PermissionType::OpenTerminalsOrPlugins)
+        );
+        let reply = PluginCommand::ReplyToPrompt {
+            request_id: 1,
+            result: PromptResult::Cancelled,
+        };
+        assert_eq!(
+            required_permission(&reply),
+            Some(PermissionType::OpenTerminalsOrPlugins)
+        );
+        assert!(may_reply_to_prompt(&RunPluginLocation::Zellij(
+            PluginTag::new("prompt")
+        )));
+        assert!(!may_reply_to_prompt(&RunPluginLocation::Zellij(
+            PluginTag::new("configuration")
+        )));
+        assert!(!may_reply_to_prompt(&RunPluginLocation::File(
+            PathBuf::from("/tmp/prompt.wasm")
+        )));
+    }
+}
+
+fn set_live_view(env: &PluginEnv, view: Option<zellij_utils::data::LiveView>) {
+    let _ = env.senders.send_to_screen(ScreenInstruction::SetLiveView {
+        plugin_pane_id: self_pane_id(env),
+        client_id: acting_client(env),
+        view,
+    });
+}
+
+fn set_live_view_input(env: &PluginEnv, capture: bool) {
+    let _ = env
+        .senders
+        .send_to_screen(ScreenInstruction::SetLiveViewInput {
+            plugin_pane_id: self_pane_id(env),
+            client_id: acting_client(env),
+            capture,
+        });
+}
+
+#[cfg(test)]
+mod answer_tests {
+    use super::*;
+
+    #[test]
+    fn a_query_answered_with_an_error_counts_as_failed_once() {
+        let swallowed = zellij_utils::errors::collect_swallowed_errors();
+        let _ = answered(GetPanePidResponse::Err("No pane 7".to_string()));
+        let _ = answered(GetPaneCwdResponse::Ok(std::path::PathBuf::from("/tmp")));
+        let errors = swallowed.take();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].message, "No pane 7");
+        assert!(
+            !errors[0].reason.contains('7'),
+            "redacted: {:?}",
+            errors[0].reason
+        );
+    }
+
+    #[test]
+    fn a_query_whose_request_cannot_go_counts_as_failed_once() {
+        // Senders to no thread, as once the session's threads are gone: the
+        // send fails, and the reply channel it carried with it is gone too.
+        let env = crate::plugins::plugin_tests::plugin_env_with_permissions(&[]);
+        let pane = PaneId::Terminal(1);
+        let queries: [(&str, Box<dyn Fn(&PluginEnv)>); 5] = [
+            ("focused pane", Box::new(|env| get_focused_pane_info(env))),
+            (
+                "scrollback",
+                Box::new(move |env| get_pane_scrollback(env, pane, false)),
+            ),
+            ("PID", Box::new(move |env| get_pane_pid(env, pane))),
+            (
+                "running command",
+                Box::new(move |env| get_pane_running_command(env, pane)),
+            ),
+            ("CWD", Box::new(move |env| get_pane_cwd(env, pane))),
+        ];
+        for (query, ask) in queries {
+            let swallowed = zellij_utils::errors::collect_swallowed_errors();
+            ask(&env);
+            let errors = swallowed.take();
+            assert_eq!(errors.len(), 1, "{query}: {errors:?}");
+        }
+    }
 }

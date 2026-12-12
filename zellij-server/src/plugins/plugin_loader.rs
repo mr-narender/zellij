@@ -1,3 +1,4 @@
+use crate::plugins::linear_memory::{StoreRole, TrackedStoreLimits};
 use crate::plugins::plugin_map::{
     PluginEnv, PluginMap, PluginMetadata, RunningPlugin, SharedEnv, VecDequeInputStream,
     WriteOutputStream,
@@ -77,6 +78,7 @@ pub struct PluginLoader<'a> {
     keybinds: SharedKeybinds,
     plugin_dir: PathBuf,
     size: Size,
+    api_trace: super::api_trace::ApiTrace,
     loading_indication: LoadingIndication,
     senders: ThreadSenders,
     engine: Engine,
@@ -118,6 +120,7 @@ impl<'a> PluginLoader<'a> {
             keybinds: loading_context.keybinds,
             plugin_dir: loading_context.plugin_dir,
             size: loading_context.size,
+            api_trace: loading_context.api_trace,
 
             skip_cache,
             senders,
@@ -220,13 +223,28 @@ impl<'a> PluginLoader<'a> {
                     .call(&mut store, ())
                     .with_context(err_context)?;
 
+                self.plugin_map.register_linear_memory(
+                    self.plugin_id,
+                    StoreRole::Worker,
+                    store.data().store_limits.gauge(),
+                );
                 let worker = RunningWorker::new(store, instance, &function_name);
                 let worker_sender = plugin_worker(worker);
                 workers.insert(function_name.into(), worker_sender);
             }
         }
 
+        self.plugin_map.register_linear_memory(
+            self.plugin_id,
+            StoreRole::Instance,
+            store.data().store_limits.gauge(),
+        );
         let subscriptions = store.data().subscriptions.clone();
+        let in_blocking_call = store
+            .data()
+            .shared
+            .as_ref()
+            .map(|shared| shared.in_blocking_call.clone());
         let plugin = Arc::new(Mutex::new(RunningPlugin::new(
             store,
             main_user_instance,
@@ -234,8 +252,11 @@ impl<'a> PluginLoader<'a> {
             self.size.cols,
         )));
         if shared {
-            self.plugin_map
-                .insert_shared(self.plugin_id, (plugin.clone(), subscriptions, workers));
+            self.plugin_map.insert_shared(
+                self.plugin_id,
+                (plugin.clone(), subscriptions, workers),
+                in_blocking_call,
+            );
         } else {
             self.plugin_map.insert(
                 self.plugin_id,
@@ -309,10 +330,15 @@ impl<'a> PluginLoader<'a> {
             subscriptions: Arc::new(Mutex::new(HashSet::new())),
             keybinds: self.keybinds.clone(),
             intercepting_key_presses: false,
+            pending_popup_size: None,
             stdin_pipe,
             stdout_pipe,
-            store_limits: create_optimized_store_limits(),
+            store_limits: TrackedStoreLimits::new(create_optimized_store_limits()),
             shared: None,
+            api_trace: self.api_trace.clone(),
+            is_worker: false,
+            error_reports: Default::default(),
+            panic_reported: Default::default(),
         };
         let mut store = Store::new(&self.engine, plugin_env);
 
@@ -421,10 +447,15 @@ impl<'a> PluginLoader<'a> {
             subscriptions: Arc::new(Mutex::new(HashSet::new())),
             keybinds: self.keybinds.clone(),
             intercepting_key_presses: false,
+            pending_popup_size: None,
             stdin_pipe,
             stdout_pipe,
-            store_limits: create_optimized_store_limits(),
+            store_limits: TrackedStoreLimits::new(create_optimized_store_limits()),
             shared: None,
+            api_trace: self.api_trace.clone(),
+            is_worker: true,
+            error_reports: Default::default(),
+            panic_reported: Default::default(),
         };
         let mut store = Store::new(&self.engine, plugin_env);
 
@@ -469,7 +500,7 @@ impl<'a> PluginLoader<'a> {
         let dirs = dirs.into_iter().filter(|(_dir_name, dir)| {
             // note that this does not protect against TOCTOU errors
             // eg. if one or more of these folders existed at the time of check but was deleted
-            // before we mounted in in the wasi environment, we'll crash
+            // before we mounted in the wasi environment, we'll crash
             // when we move to a new wasi environment, we should address this with locking if
             // there's no built-in solution
             dir.try_exists().ok().unwrap_or(false)
@@ -508,12 +539,17 @@ impl<'a> PluginLoader<'a> {
     }
 }
 
+/// The most one wasm linear memory can grow to. A store, a plugin instance
+/// or worker, can have several (`memories`), each held to it; a plugin built
+/// with Rust has one.
+pub const LINEAR_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
+
 fn create_optimized_store_limits() -> StoreLimits {
     use wasmi::StoreLimitsBuilder;
     StoreLimitsBuilder::new()
         .instances(1) // One instance per plugin
         .memories(4) // Max 4 linear memories per plugin
-        .memory_size(16 * 1024 * 1024) // 16MB per memory maximum
+        .memory_size(LINEAR_MEMORY_LIMIT_BYTES) // per memory maximum
         .tables(16) // Small table element limit
         .trap_on_grow_failure(true) // Fail fast on resource exhaustion
         .build()
