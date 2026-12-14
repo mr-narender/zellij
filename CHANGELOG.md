@@ -27,6 +27,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 * fix(terminal): render Arabic text right-to-left with contextual shaping (https://github.com/zellij-org/zellij/pull/6115)
 * fix(setup): recognise a Zellij installed by mise (https://github.com/zellij-org/zellij/pull/6139)
 * fix(plugins): shared plugins keep the client of keybind messages and timers (https://github.com/zellij-org/zellij/pull/6143)
+* fix(plugins): denied or failing plugin commands no longer crash the plugin (https://github.com/zellij-org/zellij/pull/6146)
+* fix(plugins): run_action returns an error instead of panicking on an action a plugin can't run (https://github.com/zellij-org/zellij/pull/6149)
+* fix: allow in-place upgrade of the desktop tray icon (https://github.com/zellij-org/zellij/pull/6153)
+* fix: sanitize bracketed paste robustly (https://github.com/zellij-org/zellij/pull/6155)
+* fix(keybinds): new panes, Clear and RenameSession written as keybinds read back with all their options (https://github.com/zellij-org/zellij/pull/6156)
 
 ## [0.46.1] - 2026-11-24
 * fix: "Show inbox" opens the inbox even when it's empty (https://github.com/zellij-org/zellij/pull/5869)
