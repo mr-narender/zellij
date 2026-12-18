@@ -1,14 +1,12 @@
-use ansi_term::{
-    unstyled_len, ANSIString, ANSIStrings,
-    Color::{Fixed, RGB},
-    Style,
-};
+use crate::painting::Ink;
+use crate::painting::{PaintStyle, Painted, PaintedLine};
+use crate::status_bar::unstyled_len;
+use zellij_tile::graphemes::display_width;
 use zellij_tile::prelude::actions::Action;
 use zellij_tile::prelude::*;
-use zellij_tile_utils::palette_match;
 
 use crate::status_bar::{
-    action_key, action_key_group, style_key_with_modifier,
+    action_key, action_key_group, bars_hint, style_key_with_modifier,
     tip::{data::TIPS, TipFn},
     LinePart, MORE_MSG, TO_NORMAL,
 };
@@ -17,52 +15,53 @@ fn full_length_shortcut(
     is_first_shortcut: bool,
     key: Vec<KeyWithModifier>,
     action: &str,
-    palette: Styling,
 ) -> LinePart {
     if key.is_empty() {
         return LinePart::default();
     }
 
-    let text_color = palette_match!(palette.text_unselected.base);
+    let text_color = Ink::Base;
 
     let separator = if is_first_shortcut { " " } else { " / " };
-    let mut bits: Vec<ANSIString> = vec![Style::new().fg(text_color).paint(separator)];
-    bits.extend(style_key_with_modifier(&key, &palette, None));
+    let mut bits: Vec<Painted> = vec![PaintStyle::new().fg(text_color).paint(separator)];
+    bits.extend(style_key_with_modifier(&key));
     bits.push(
-        Style::new()
+        PaintStyle::new()
             .fg(text_color)
             .bold()
             .paint(format!(" {}", action)),
     );
-    let part = ANSIStrings(&bits);
+    let part = PaintedLine(&bits);
 
     LinePart {
         part: part.to_string(),
         len: unstyled_len(&part),
+        ..Default::default()
     }
 }
 
-fn locked_interface_indication(palette: Styling) -> LinePart {
+fn locked_interface_indication() -> LinePart {
     let locked_text = " -- INTERFACE LOCKED -- ";
-    let locked_text_len = locked_text.chars().count();
-    let text_color = palette_match!(palette.text_unselected.base);
-    let locked_styled_text = Style::new().fg(text_color).bold().paint(locked_text);
+    let locked_text_len = display_width(&locked_text);
+    let text_color = Ink::Base;
+    let locked_styled_text = PaintStyle::new().fg(text_color).bold().paint(locked_text);
     LinePart {
         part: locked_styled_text.to_string(),
         len: locked_text_len,
+        ..Default::default()
     }
 }
 
 fn add_shortcut(
-    help: &ModeInfo,
+    _help: &ModeInfo,
     linepart: &LinePart,
     text: &str,
     keys: Vec<KeyWithModifier>,
 ) -> LinePart {
     let shortcut = if linepart.len == 0 {
-        full_length_shortcut(true, keys, text, help.style.colors)
+        full_length_shortcut(true, keys, text)
     } else {
-        full_length_shortcut(false, keys, text, help.style.colors)
+        full_length_shortcut(false, keys, text)
     };
 
     let mut new_linepart = LinePart::default();
@@ -124,6 +123,11 @@ fn get_keys_and_hints(mi: &ModeInfo) -> Vec<(String, String, Vec<KeyWithModifier
         (s("Toggle Floating"), s("Floating"),
             action_key(&km, &[A::ToggleFloatingPanes, TO_NORMAL])),
         (s("Toggle Embed"), s("Embed"), action_key(&km, &[A::TogglePaneEmbedOrFloating, TO_NORMAL])),
+        (s("Stack titles in a row/column"), s("Stack titles"), action_key(&km, &[A::ToggleStackListOrientation, TO_NORMAL])),
+        (s("Mute"), s("Mute"), action_key(&km, &[A::MutePane, TO_NORMAL])),
+        (s("Ignore output"), s("Ignore"), action_key(&km, &[A::IgnorePaneOutput, TO_NORMAL])),
+        (s("Watch"), s("Watch"), action_key(&km, &[A::WatchPane, TO_NORMAL])),
+        (s(bars_hint(mi).0), s(bars_hint(mi).1), action_key(&km, &[A::ToggleBars{bars: vec![]}, TO_NORMAL])),
         (s("Select pane"), s("Select"), to_normal_key),
     ]} else if mi.mode == IM::Tab {
         let old_keymap = mi.get_mode_keybinds();
@@ -159,6 +163,10 @@ fn get_keys_and_hints(mi: &ModeInfo) -> Vec<(String, String, Vec<KeyWithModifier
             &[Action::BreakPaneRight, TO_NORMAL],
         ])),
         (s("Toggle"), s("Toggle"), action_key(&km, &[A::ToggleTab])),
+        (s("Layout"), s("Layout"), action_key_group(&km, &[
+            &[A::NextSwapLayout],
+            &[A::PreviousSwapLayout],
+        ])),
         (s("Select pane"), s("Select"), to_normal_key),
     ]} else if mi.mode == IM::Resize { vec![
         (s("Increase/Decrease size"), s("Increase/Decrease"),
@@ -217,7 +225,11 @@ fn get_keys_and_hints(mi: &ModeInfo) -> Vec<(String, String, Vec<KeyWithModifier
         (s("Whole words"), s("Whole"),
             action_key(&km, &[A::SearchToggleOption{option: SOpt::WholeWord}])),
     ]} else if mi.mode == IM::Session { vec![
+        (s("Next item"), s("Next"), action_key(&km, &[A::GoToNextAttention, TO_NORMAL])),
+        (s("Inbox"), s("Inbox"), action_key(&km, &[A::ToggleSessionCard, TO_NORMAL])),
         (s("Detach"), s("Detach"), action_key(&km, &[Action::Detach])),
+        (s("Rename"), s("Rename"),
+            action_key(&km, &[A::SwitchToMode{input_mode: IM::RenameSession}, A::SessionNameInput{input: vec![0]}])),
         (s("Session Manager"), s("Manager"), action_key(&km, &[A::LaunchOrFocusPlugin{plugin: Default::default(), should_float: true, move_to_focused_tab: true, should_open_in_place: false, close_replaced_pane: false, skip_cache: false, tab_id: None}, TO_NORMAL])),
         (s("Select pane"), s("Select"), to_normal_key),
     ]} else if mi.mode == IM::Tmux { vec![
@@ -243,7 +255,7 @@ fn get_keys_and_hints(mi: &ModeInfo) -> Vec<(String, String, Vec<KeyWithModifier
         (s("Previous Tab"), s("Previous"), action_key(&km, &[A::GoToPreviousTab, TO_NORMAL])),
         (s("Next Tab"), s("Next"), action_key(&km, &[A::GoToNextTab, TO_NORMAL])),
         (s("Select pane"), s("Select"), to_normal_key),
-    ]} else if matches!(mi.mode, IM::RenamePane | IM::RenameTab) { vec![
+    ]} else if matches!(mi.mode, IM::RenamePane | IM::RenameTab | IM::RenameSession) { vec![
         (s("When done"), s("Done"), to_normal_key),
         (s("Select pane"), s("Select"), action_key_group(&km, &[
             &[A::MoveFocus{direction: Dir::Left}], &[A::MoveFocus{direction: Dir::Down}],
@@ -254,7 +266,7 @@ fn get_keys_and_hints(mi: &ModeInfo) -> Vec<(String, String, Vec<KeyWithModifier
 fn full_shortcut_list(help: &ModeInfo, tip: TipFn) -> LinePart {
     match help.mode {
         InputMode::Normal => tip(help),
-        InputMode::Locked => locked_interface_indication(help.style.colors),
+        InputMode::Locked => locked_interface_indication(),
         _ => full_shortcut_list_nonstandard_mode(help),
     }
 }
@@ -272,7 +284,7 @@ fn shortened_shortcut_list_nonstandard_mode(help: &ModeInfo) -> LinePart {
 fn shortened_shortcut_list(help: &ModeInfo, tip: TipFn) -> LinePart {
     match help.mode {
         InputMode::Normal => tip(help),
-        InputMode::Locked => locked_interface_indication(help.style.colors),
+        InputMode::Locked => locked_interface_indication(),
         _ => shortened_shortcut_list_nonstandard_mode(help),
     }
 }
@@ -283,9 +295,13 @@ fn best_effort_shortcut_list_nonstandard_mode(help: &ModeInfo, max_len: usize) -
 
     for (_, short, keys) in keys_and_hints.into_iter() {
         let new_line_part = add_shortcut(help, &line_part, &short, keys.to_vec());
-        if new_line_part.len + MORE_MSG.chars().count() > max_len {
-            line_part.part = format!("{}{}", line_part.part, MORE_MSG);
-            line_part.len += MORE_MSG.chars().count();
+        if new_line_part.len + display_width(&MORE_MSG) > max_len {
+            line_part.part = format!(
+                "{}{}",
+                line_part.part,
+                PaintedLine(&[PaintStyle::new().paint(MORE_MSG)])
+            );
+            line_part.len += display_width(&MORE_MSG);
             break;
         }
         line_part = new_line_part;
@@ -304,7 +320,7 @@ fn best_effort_shortcut_list(help: &ModeInfo, tip: TipFn, max_len: usize) -> Lin
             }
         },
         InputMode::Locked => {
-            let line_part = locked_interface_indication(help.style.colors);
+            let line_part = locked_interface_indication();
             if line_part.len <= max_len {
                 line_part
             } else {
@@ -340,45 +356,45 @@ pub fn ascended_to_host_session_hint(help: &ModeInfo, max_len: usize) -> LinePar
 }
 
 fn nested_session_status_hint(
-    help: &ModeInfo,
+    _help: &ModeInfo,
     label: &str,
     keys: &[KeyWithModifier],
     max_len: usize,
 ) -> LinePart {
-    let palette = help.style.colors;
-    let text_color = palette_match!(palette.text_unselected.base);
-    let styled_label = Style::new().dimmed().italic().paint(format!(" {}", label));
-    let mut key_bits: Vec<ANSIString> = vec![];
+    let text_color = Ink::Base;
+    let styled_label = PaintStyle::new()
+        .dimmed()
+        .italic()
+        .paint(format!(" {}", label));
+    let mut key_bits: Vec<Painted> = vec![];
     if keys.is_empty() {
-        key_bits.push(Style::new().dimmed().italic().paint("<unbound>"));
+        key_bits.push(PaintStyle::new().dimmed().italic().paint("<unbound>"));
     } else {
         for (i, key) in keys.iter().enumerate() {
             if i > 0 {
-                key_bits.push(Style::new().fg(text_color).paint(" + "));
+                key_bits.push(PaintStyle::new().fg(text_color).paint(" + "));
             }
-            key_bits.extend(style_key_with_modifier(
-                std::slice::from_ref(key),
-                &palette,
-                None,
-            ));
+            key_bits.extend(style_key_with_modifier(std::slice::from_ref(key)));
         }
     }
-    let mut bits: Vec<ANSIString> = vec![styled_label];
+    let mut bits: Vec<Painted> = vec![styled_label];
     bits.extend(key_bits.clone());
-    let part = ANSIStrings(&bits);
+    let part = PaintedLine(&bits);
     let len = unstyled_len(&part);
     if len <= max_len {
         return LinePart {
             part: part.to_string(),
             len,
+            ..Default::default()
         };
     }
-    let part = ANSIStrings(&key_bits);
+    let part = PaintedLine(&key_bits);
     let len = unstyled_len(&part);
     if len <= max_len {
         LinePart {
             part: part.to_string(),
             len,
+            ..Default::default()
         }
     } else {
         LinePart::default()
@@ -395,57 +411,63 @@ pub fn text_copied_hint(copy_destination: CopyDestination) -> LinePart {
         CopyDestination::System => "Text copied to system clipboard",
     };
     LinePart {
-        part: serialize_text(&Text::new(&hint).color_range(2, ..).opaque()),
-        len: hint.len(),
+        part: serialize_text(&Text::from(hint).color_range(2, ..).opaque()),
+        len: display_width(hint),
+        ..Default::default()
     }
 }
 
-pub fn system_clipboard_error(palette: &Styling) -> LinePart {
+pub fn system_clipboard_error() -> LinePart {
     let hint = " Error using the system clipboard.";
-    let red_color = palette_match!(palette.text_unselected.emphasis_3);
+    let red_color = Ink::Emphasis(3);
     LinePart {
-        part: Style::new().fg(red_color).bold().paint(hint).to_string(),
-        len: hint.len(),
+        part: PaintStyle::new()
+            .fg(red_color)
+            .bold()
+            .paint(hint)
+            .to_string(),
+        len: display_width(hint),
+        ..Default::default()
     }
 }
 
-pub fn fullscreen_panes_to_hide(palette: &Styling, panes_to_hide: usize) -> LinePart {
-    let text_color = palette_match!(palette.text_unselected.base);
-    let green_color = palette_match!(palette.text_unselected.emphasis_2);
-    let orange_color = palette_match!(palette.text_unselected.emphasis_0);
-    let shortcut_left_separator = Style::new().fg(text_color).bold().paint(" (");
-    let shortcut_right_separator = Style::new().fg(text_color).bold().paint("): ");
+pub fn fullscreen_panes_to_hide(panes_to_hide: usize) -> LinePart {
+    let text_color = Ink::Base;
+    let green_color = Ink::Emphasis(2);
+    let orange_color = Ink::Emphasis(0);
+    let shortcut_left_separator = PaintStyle::new().fg(text_color).bold().paint(" (");
+    let shortcut_right_separator = PaintStyle::new().fg(text_color).bold().paint("): ");
     let fullscreen = "FULLSCREEN";
     let puls = "+ ";
     let panes = panes_to_hide.to_string();
     let hide = " hidden panes";
-    let len = fullscreen.chars().count()
-        + puls.chars().count()
-        + panes.chars().count()
-        + hide.chars().count()
+    let len = display_width(&fullscreen)
+        + display_width(&puls)
+        + display_width(&panes)
+        + display_width(&hide)
         + 5;
     LinePart {
         part: format!(
             "{}{}{}{}{}{}",
             shortcut_left_separator,
-            Style::new().fg(orange_color).bold().paint(fullscreen),
+            PaintStyle::new().fg(orange_color).bold().paint(fullscreen),
             shortcut_right_separator,
-            Style::new().fg(text_color).bold().paint(puls),
-            Style::new().fg(green_color).bold().paint(panes),
-            Style::new().fg(text_color).bold().paint(hide)
+            PaintStyle::new().fg(text_color).bold().paint(puls),
+            PaintStyle::new().fg(green_color).bold().paint(panes),
+            PaintStyle::new().fg(text_color).bold().paint(hide)
         ),
         len,
+        ..Default::default()
     }
 }
 
 pub fn floating_panes_are_visible(mode_info: &ModeInfo) -> LinePart {
-    let palette = mode_info.style.colors;
     let km = &mode_info.get_mode_keybinds();
-    let white_color = palette_match!(palette.text_unselected.base);
-    let green_color = palette_match!(palette.text_unselected.emphasis_2);
-    let orange_color = palette_match!(palette.text_unselected.emphasis_0);
-    let shortcut_left_separator = Style::new().fg(white_color).bold().paint(" (");
-    let shortcut_right_separator = Style::new().fg(white_color).bold().paint("): ");
+    let white_color = Ink::Base;
+    let green_color = Ink::Emphasis(2);
+    let orange_color = Ink::Emphasis(0);
+    let shortcut_left_separator = PaintStyle::new().fg(white_color).bold().paint(" (");
+    let shortcut_right_separator = PaintStyle::new().fg(white_color).bold().paint("): ");
     let floating_panes = "FLOATING PANES VISIBLE";
     let press = "Press ";
     let pane_mode = format!(
@@ -473,83 +495,98 @@ pub fn floating_panes_are_visible(mode_info: &ModeInfo) -> LinePart {
     let p_right_separator = "> ";
     let to_hide = "to hide.";
 
-    let len = floating_panes.chars().count()
-        + press.chars().count()
-        + pane_mode.chars().count()
-        + plus.chars().count()
-        + p_left_separator.chars().count()
-        + p.chars().count()
-        + p_right_separator.chars().count()
-        + to_hide.chars().count()
+    let len = display_width(&floating_panes)
+        + display_width(&press)
+        + display_width(&pane_mode)
+        + display_width(&plus)
+        + display_width(&p_left_separator)
+        + display_width(&p)
+        + display_width(&p_right_separator)
+        + display_width(&to_hide)
         + 5;
     LinePart {
         part: format!(
             "{}{}{}{}{}{}{}{}{}{}",
             shortcut_left_separator,
-            Style::new().fg(orange_color).bold().paint(floating_panes),
+            PaintStyle::new()
+                .fg(orange_color)
+                .bold()
+                .paint(floating_panes),
             shortcut_right_separator,
-            Style::new().fg(white_color).bold().paint(press),
-            Style::new().fg(green_color).bold().paint(pane_mode),
-            Style::new().fg(white_color).bold().paint(plus),
-            Style::new().fg(white_color).bold().paint(p_left_separator),
-            Style::new().fg(green_color).bold().paint(p),
-            Style::new().fg(white_color).bold().paint(p_right_separator),
-            Style::new().fg(white_color).bold().paint(to_hide),
+            PaintStyle::new().fg(white_color).bold().paint(press),
+            PaintStyle::new().fg(green_color).bold().paint(pane_mode),
+            PaintStyle::new().fg(white_color).bold().paint(plus),
+            PaintStyle::new()
+                .fg(white_color)
+                .bold()
+                .paint(p_left_separator),
+            PaintStyle::new().fg(green_color).bold().paint(p),
+            PaintStyle::new()
+                .fg(white_color)
+                .bold()
+                .paint(p_right_separator),
+            PaintStyle::new().fg(white_color).bold().paint(to_hide),
         ),
         len,
+        ..Default::default()
     }
 }
 
-pub fn locked_fullscreen_panes_to_hide(palette: &Styling, panes_to_hide: usize) -> LinePart {
-    let text_color = palette_match!(palette.text_unselected.base);
-    let green_color = palette_match!(palette.text_unselected.emphasis_2);
-    let orange_color = palette_match!(palette.text_unselected.emphasis_0);
+pub fn locked_fullscreen_panes_to_hide(panes_to_hide: usize) -> LinePart {
+    let text_color = Ink::Base;
+    let green_color = Ink::Emphasis(2);
+    let orange_color = Ink::Emphasis(0);
     let locked_text = " -- INTERFACE LOCKED -- ";
-    let shortcut_left_separator = Style::new().fg(text_color).bold().paint(" (");
-    let shortcut_right_separator = Style::new().fg(text_color).bold().paint("): ");
+    let shortcut_left_separator = PaintStyle::new().fg(text_color).bold().paint(" (");
+    let shortcut_right_separator = PaintStyle::new().fg(text_color).bold().paint("): ");
     let fullscreen = "FULLSCREEN";
     let puls = "+ ";
     let panes = panes_to_hide.to_string();
     let hide = " hidden panes";
-    let len = locked_text.chars().count()
-        + fullscreen.chars().count()
-        + puls.chars().count()
-        + panes.chars().count()
-        + hide.chars().count()
+    let len = display_width(&locked_text)
+        + display_width(&fullscreen)
+        + display_width(&puls)
+        + display_width(&panes)
+        + display_width(&hide)
         + 5;
     LinePart {
         part: format!(
             "{}{}{}{}{}{}{}",
-            Style::new().fg(text_color).bold().paint(locked_text),
+            PaintStyle::new().fg(text_color).bold().paint(locked_text),
             shortcut_left_separator,
-            Style::new().fg(orange_color).bold().paint(fullscreen),
+            PaintStyle::new().fg(orange_color).bold().paint(fullscreen),
             shortcut_right_separator,
-            Style::new().fg(text_color).bold().paint(puls),
-            Style::new().fg(green_color).bold().paint(panes),
-            Style::new().fg(text_color).bold().paint(hide)
+            PaintStyle::new().fg(text_color).bold().paint(puls),
+            PaintStyle::new().fg(green_color).bold().paint(panes),
+            PaintStyle::new().fg(text_color).bold().paint(hide)
         ),
         len,
+        ..Default::default()
     }
 }
 
-pub fn locked_floating_panes_are_visible(palette: &Styling) -> LinePart {
-    let white_color = palette_match!(palette.text_unselected.base);
-    let orange_color = palette_match!(palette.text_unselected.emphasis_0);
-    let shortcut_left_separator = Style::new().fg(white_color).bold().paint(" (");
-    let shortcut_right_separator = Style::new().fg(white_color).bold().paint(")");
+pub fn locked_floating_panes_are_visible() -> LinePart {
+    let white_color = Ink::Base;
+    let orange_color = Ink::Emphasis(0);
+    let shortcut_left_separator = PaintStyle::new().fg(white_color).bold().paint(" (");
+    let shortcut_right_separator = PaintStyle::new().fg(white_color).bold().paint(")");
     let locked_text = " -- INTERFACE LOCKED -- ";
     let floating_panes = "FLOATING PANES VISIBLE";
 
-    let len = locked_text.chars().count() + floating_panes.chars().count();
+    let len = display_width(&locked_text) + display_width(&floating_panes);
     LinePart {
         part: format!(
             "{}{}{}{}",
-            Style::new().fg(white_color).bold().paint(locked_text),
+            PaintStyle::new().fg(white_color).bold().paint(locked_text),
             shortcut_left_separator,
-            Style::new().fg(orange_color).bold().paint(floating_panes),
+            PaintStyle::new()
+                .fg(orange_color)
+                .bold()
+                .paint(floating_panes),
             shortcut_right_separator,
         ),
         len,
+        ..Default::default()
     }
 }
 
@@ -557,22 +594,16 @@ pub fn locked_floating_panes_are_visible(palette: &Styling) -> LinePart {
 mod tests {
     use super::*;
 
-    fn unstyle(line_part: LinePart) -> String {
-        let string = line_part.to_string();
-
-        let re = regex::Regex::new(r"\x1b\[[0-9;]*m").unwrap();
-        let string = re.replace_all(&string, "".to_string());
-
-        string.to_string()
+    fn plain_text(line_part: LinePart) -> String {
+        crate::painting::visible_text(&line_part.to_string())
     }
 
     #[test]
     fn full_length_shortcut_with_key() {
         let keyvec = vec![KeyWithModifier::new(BareKey::Char('a'))];
-        let palette = Styling::default();
 
-        let ret = full_length_shortcut(false, keyvec, "Foobar", palette);
-        let ret = unstyle(ret);
+        let ret = full_length_shortcut(false, keyvec, "Foobar");
+        let ret = plain_text(ret);
 
         assert_eq!(ret, " / <a> Foobar");
     }
@@ -580,10 +611,9 @@ mod tests {
     #[test]
     fn full_length_shortcut_with_key_first_element() {
         let keyvec = vec![KeyWithModifier::new(BareKey::Char('a'))];
-        let palette = Styling::default();
 
-        let ret = full_length_shortcut(true, keyvec, "Foobar", palette);
-        let ret = unstyle(ret);
+        let ret = full_length_shortcut(true, keyvec, "Foobar");
+        let ret = plain_text(ret);
 
         assert_eq!(ret, " <a> Foobar");
     }
@@ -591,10 +621,9 @@ mod tests {
     #[test]
     fn full_length_shortcut_without_key() {
         let keyvec = vec![];
-        let palette = Styling::default();
 
-        let ret = full_length_shortcut(false, keyvec, "Foobar", palette);
-        let ret = unstyle(ret);
+        let ret = full_length_shortcut(false, keyvec, "Foobar");
+        let ret = plain_text(ret);
 
         assert_eq!(ret, "");
     }
@@ -602,10 +631,9 @@ mod tests {
     #[test]
     fn full_length_shortcut_with_key_unprintable_1() {
         let keyvec = vec![KeyWithModifier::new(BareKey::Enter)];
-        let palette = Styling::default();
 
-        let ret = full_length_shortcut(false, keyvec, "Foobar", palette);
-        let ret = unstyle(ret);
+        let ret = full_length_shortcut(false, keyvec, "Foobar");
+        let ret = plain_text(ret);
 
         assert_eq!(ret, " / <ENTER> Foobar");
     }
@@ -613,10 +641,9 @@ mod tests {
     #[test]
     fn full_length_shortcut_with_key_unprintable_2() {
         let keyvec = vec![KeyWithModifier::new(BareKey::Backspace)];
-        let palette = Styling::default();
 
-        let ret = full_length_shortcut(false, keyvec, "Foobar", palette);
-        let ret = unstyle(ret);
+        let ret = full_length_shortcut(false, keyvec, "Foobar");
+        let ret = plain_text(ret);
 
         assert_eq!(ret, " / <BACKSPACE> Foobar");
     }
@@ -624,10 +651,9 @@ mod tests {
     #[test]
     fn full_length_shortcut_with_ctrl_key() {
         let keyvec = vec![KeyWithModifier::new(BareKey::Char('a')).with_ctrl_modifier()];
-        let palette = Styling::default();
 
-        let ret = full_length_shortcut(false, keyvec, "Foobar", palette);
-        let ret = unstyle(ret);
+        let ret = full_length_shortcut(false, keyvec, "Foobar");
+        let ret = plain_text(ret);
 
         assert_eq!(ret, " / Ctrl + <a> Foobar");
     }
@@ -635,10 +661,9 @@ mod tests {
     #[test]
     fn full_length_shortcut_with_alt_key() {
         let keyvec = vec![KeyWithModifier::new(BareKey::Char('a')).with_alt_modifier()];
-        let palette = Styling::default();
 
-        let ret = full_length_shortcut(false, keyvec, "Foobar", palette);
-        let ret = unstyle(ret);
+        let ret = full_length_shortcut(false, keyvec, "Foobar");
+        let ret = plain_text(ret);
 
         assert_eq!(ret, " / Alt + <a> Foobar");
     }
@@ -650,10 +675,9 @@ mod tests {
             KeyWithModifier::new(BareKey::Char('b')),
             KeyWithModifier::new(BareKey::Char('c')),
         ];
-        let palette = Styling::default();
 
-        let ret = full_length_shortcut(false, keyvec, "Foobar", palette);
-        let ret = unstyle(ret);
+        let ret = full_length_shortcut(false, keyvec, "Foobar");
+        let ret = plain_text(ret);
 
         assert_eq!(ret, " / <a|b|c> Foobar");
     }
@@ -665,10 +689,9 @@ mod tests {
             KeyWithModifier::new(BareKey::Char('b')).with_ctrl_modifier(),
             KeyWithModifier::new(BareKey::Enter),
         ];
-        let palette = Styling::default();
 
-        let ret = full_length_shortcut(false, keyvec, "Foobar", palette);
-        let ret = unstyle(ret);
+        let ret = full_length_shortcut(false, keyvec, "Foobar");
+        let ret = plain_text(ret);
 
         assert_eq!(ret, " / <a|Ctrl b|ENTER> Foobar");
     }
@@ -680,10 +703,9 @@ mod tests {
             KeyWithModifier::new(BareKey::Char('b')).with_ctrl_modifier(),
             KeyWithModifier::new(BareKey::Char('c')).with_ctrl_modifier(),
         ];
-        let palette = Styling::default();
 
-        let ret = full_length_shortcut(false, keyvec, "Foobar", palette);
-        let ret = unstyle(ret);
+        let ret = full_length_shortcut(false, keyvec, "Foobar");
+        let ret = plain_text(ret);
 
         assert_eq!(ret, " / Ctrl + <a|b|c> Foobar");
     }
@@ -744,7 +766,7 @@ mod tests {
         };
 
         let ret = keybinds(&mode_info, "quicknav", 500);
-        let ret = unstyle(ret);
+        let ret = plain_text(ret);
 
         assert_eq!(
             ret,
@@ -808,7 +830,7 @@ mod tests {
         };
 
         let ret = keybinds(&mode_info, "quicknav", 35);
-        let ret = unstyle(ret);
+        let ret = plain_text(ret);
 
         assert_eq!(ret, " <n> New / <←↓↑→> Move ... ");
     }
@@ -869,7 +891,7 @@ mod tests {
         };
 
         let ret = keybinds(&mode_info, "quicknav", 500);
-        let ret = unstyle(ret);
+        let ret = plain_text(ret);
 
         assert_eq!(ret, " <BACKSPACE> New / Ctrl + <a|ENTER|1|SPACE> Change Focus / <ESC> Close / <END> Toggle Fullscreen");
     }

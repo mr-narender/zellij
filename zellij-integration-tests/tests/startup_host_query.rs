@@ -9,6 +9,15 @@ use zellij_integration_tests::{
 };
 
 const IDLE_BEYOND_SHORT_FLUSH: Duration = Duration::from_millis(150);
+const EXIT_QUERY: &[u8] = b"\x1b[?1004l\x1b[c";
+const EXIT_ALTERNATE_SCREEN: &[u8] = b"\x1b[?1049l";
+const PRIMARY_DA_REPLY: &[u8] = b"\x1b[?62;22c";
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
 
 fn start_zellij_with_a_silent_host() -> TestSession {
     TestRunner::new(TERMINAL_SIZE)
@@ -181,6 +190,106 @@ fn normal_typing_is_not_delayed_or_duplicated() {
         occurrences, 1,
         "typed keys must reach the pane exactly once: {:?}",
         stdin
+    );
+
+    unlock_interface(&zellij);
+    zellij.quit();
+}
+
+#[test]
+fn a_detaching_client_waits_for_the_host_to_stop_reporting_and_drops_input_meanwhile() {
+    let mut zellij = start_zellij_with_a_silent_host();
+    let terminal = claim_first_terminal_and_wait_for_prompt(&zellij);
+    terminal.disable_echo();
+    zellij.send_stdin(PRIMARY_DA_REPLY);
+
+    zellij.send_stdin(&keys::ctrl('o'));
+    zellij.send_stdin(&keys::key('d'));
+    zellij.wait_until_raw_output(
+        "the client turned host reporting off and asked the host to confirm",
+        |bytes| contains_bytes(bytes, EXIT_QUERY),
+    );
+
+    zellij.send_stdin(b"leak\x1b[<35;10;5M\x1b[I");
+    sleep(IDLE_BEYOND_SHORT_FLUSH);
+    assert!(
+        !contains_bytes(&zellij.raw_bytes(), EXIT_ALTERNATE_SCREEN),
+        "the client restored the terminal before the host confirmed it stopped reporting"
+    );
+
+    zellij.send_stdin(PRIMARY_DA_REPLY);
+    zellij.wait_until_raw_output("the client left the alternate screen", |bytes| {
+        contains_bytes(bytes, EXIT_ALTERNATE_SCREEN)
+    });
+    zellij.wait_for_main_client_to_exit();
+
+    let stdin = terminal.stdin_bytes();
+    assert!(
+        !contains_bytes(&stdin, b"leak"),
+        "input that arrived while the client was exiting reached the pane: {:?}",
+        String::from_utf8_lossy(&stdin)
+    );
+    zellij.kill_session();
+}
+
+#[test]
+fn the_nested_session_announcement_is_not_written_to_a_host_that_is_not_zellij() {
+    let mut zellij = start_zellij_with_a_silent_host();
+    claim_first_terminal_and_wait_for_prompt(&zellij);
+    zellij.send_stdin(b"\x1bP>|iTerm2 3.5.0\x1b\\");
+    zellij.send_stdin(PRIMARY_DA_REPLY);
+    sleep(IDLE_BEYOND_SHORT_FLUSH);
+    let raw_output = zellij.raw_bytes();
+    assert!(
+        !contains_bytes(
+            &raw_output,
+            zellij_utils::nested_session::NESTED_FRAME_HEADER
+        ),
+        "a nested-session announcement was written to a host that is not zellij"
+    );
+    assert!(
+        contains_bytes(&raw_output, b"\x1b[>q"),
+        "the host terminal was not asked for its name"
+    );
+    zellij.quit();
+}
+
+#[test]
+fn with_the_host_check_off_the_announcement_is_sent_at_startup() {
+    let mut zellij = TestRunner::new(TERMINAL_SIZE)
+        .with_host_terminal(HostTerminal::Manual)
+        .with_config("nested_session_host_check false")
+        .start();
+    claim_first_terminal_and_wait_for_prompt(&zellij);
+    zellij.wait_until_raw_output("the nested-session announcement was sent", |bytes| {
+        contains_bytes(bytes, zellij_utils::nested_session::NESTED_FRAME_HEADER)
+    });
+    zellij.send_stdin(PRIMARY_DA_REPLY);
+    sleep(IDLE_BEYOND_SHORT_FLUSH);
+    assert!(
+        !contains_bytes(&zellij.raw_bytes(), b"\x1b[>q"),
+        "the host terminal was asked for its name although the host check is off"
+    );
+    zellij.quit();
+}
+
+#[test]
+fn alt_p_followed_by_greater_than_reaches_the_pane_without_a_stall() {
+    let mut zellij = start_zellij();
+    let terminal = claim_first_terminal_and_wait_for_prompt(&zellij);
+    lock_interface(&zellij);
+    terminal.disable_echo();
+
+    let sent_at = std::time::Instant::now();
+    zellij.send_stdin(b"\x1bP>");
+    terminal.wait_for_stdin("alt p and greater-than reached the pane", |stdin_bytes| {
+        contains_bytes(stdin_bytes, b"\x1bP>")
+    });
+    let elapsed = sent_at.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "alt p followed by greater-than was held back for {:?}",
+        elapsed
     );
 
     unlock_interface(&zellij);

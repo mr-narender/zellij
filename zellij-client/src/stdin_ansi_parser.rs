@@ -67,6 +67,9 @@ pub enum HostReply {
     KittyGraphicsSupport(bool),
     KittyZlibSupport(bool),
     SixelSupport(bool),
+    GraphemeClusterMode(u8),
+    ProgramStatusSupport,
+    TerminalName(String),
 }
 
 /// Retained alias for the pre-refactor type name used by other modules in
@@ -89,6 +92,9 @@ impl HostReply {
             static ref COLOR_REGISTER_RE: Regex = Regex::new(r"^4;(\d+);(.*)$").unwrap();
         }
         let s = std::str::from_utf8(payload).ok()?;
+        if s == "7501;?" || s.starts_with("7501;?:") {
+            return Some(HostReply::ProgramStatusSupport);
+        }
         if let Some(caps) = BG_RE.captures(s) {
             return Some(HostReply::BackgroundColor(caps[1].to_string()));
         }
@@ -120,6 +126,11 @@ impl HostReply {
             // to CSI ?996n, or unsolicited host-theme notification when
             // CSI ?2031h is enabled.
             static ref THEME_RE: Regex = Regex::new(r"^\u{1b}\[\?997;([12])n$").unwrap();
+            static ref GRAPHEME_CLUSTER_RE: Regex = Regex::new(r"^\u{1b}\[\?2027;([0-4])\$y$").unwrap();
+        }
+        if let Some(caps) = GRAPHEME_CLUSTER_RE.captures(s) {
+            let value: u8 = caps[1].parse().ok()?;
+            return Some(HostReply::GraphemeClusterMode(value));
         }
         if let Some(caps) = PIX_RE.captures(s) {
             let which: usize = caps[1].parse().ok()?;
@@ -195,6 +206,7 @@ pub struct ForwardSlot {
 enum BatchOwner {
     Zellij,
     Pane(ForwardSlot),
+    ExitSentinel(std::sync::mpsc::Sender<()>),
 }
 
 #[derive(Debug, Clone)]
@@ -204,6 +216,92 @@ struct QueryBatch {
 }
 
 pub const PRIMARY_DA_QUERY: &[u8] = b"\x1b[c";
+pub const TERMINAL_NAME_QUERY: &str = "\u{1b}[>q";
+const TERMINAL_NAME_REPLY_HEADER: &[u8] = b"\x1bP>|";
+const TERMINAL_NAME_REPLY_MAX_BYTES: usize = 256;
+
+#[derive(Debug, Default)]
+pub struct TerminalNameExtractor {
+    partial: Vec<u8>,
+}
+
+impl TerminalNameExtractor {
+    pub fn new() -> Self {
+        TerminalNameExtractor::default()
+    }
+
+    pub fn extract(&mut self, bytes: &[u8]) -> (Vec<u8>, Option<String>) {
+        let mut working = std::mem::take(&mut self.partial);
+        working.extend_from_slice(bytes);
+        let mut out = Vec::with_capacity(working.len());
+        let mut name = None;
+        let mut i = 0;
+        while i < working.len() {
+            let rest = &working[i..];
+            if rest[0] != 0x1b {
+                out.push(rest[0]);
+                i += 1;
+                continue;
+            }
+            match terminal_name_reply_status(rest) {
+                SeqStatus::Complete(len) => {
+                    let body = &rest[TERMINAL_NAME_REPLY_HEADER.len()..len - 2];
+                    name = Some(String::from_utf8_lossy(body).into_owned());
+                    i += len;
+                },
+                SeqStatus::NeedMore => {
+                    self.partial = rest.to_vec();
+                    return (out, name);
+                },
+                SeqStatus::Malformed => {
+                    out.push(rest[0]);
+                    i += 1;
+                },
+            }
+        }
+        (out, name)
+    }
+
+    pub fn partial_bytes(&self) -> &[u8] {
+        &self.partial
+    }
+
+    pub fn take_partial(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.partial)
+    }
+}
+
+fn terminal_name_reply_status(buf: &[u8]) -> SeqStatus {
+    let header_len = TERMINAL_NAME_REPLY_HEADER.len();
+    if buf.len() < header_len {
+        return if TERMINAL_NAME_REPLY_HEADER.starts_with(buf) && buf.len() > 2 {
+            SeqStatus::NeedMore
+        } else {
+            SeqStatus::Malformed
+        };
+    }
+    if &buf[..header_len] != TERMINAL_NAME_REPLY_HEADER {
+        return SeqStatus::Malformed;
+    }
+    let mut i = header_len;
+    while i < buf.len() && i < TERMINAL_NAME_REPLY_MAX_BYTES {
+        match buf[i] {
+            0x1b => {
+                return match buf.get(i + 1) {
+                    Some(&b'\\') => SeqStatus::Complete(i + 2),
+                    Some(_) => SeqStatus::Malformed,
+                    None => SeqStatus::NeedMore,
+                }
+            },
+            _ => i += 1,
+        }
+    }
+    if i >= TERMINAL_NAME_REPLY_MAX_BYTES {
+        SeqStatus::Malformed
+    } else {
+        SeqStatus::NeedMore
+    }
+}
 
 const UNANSWERED_BATCH_EXPIRY: Duration = Duration::from_secs(5);
 
@@ -259,7 +357,10 @@ fn is_user_input(event: &InputEvent) -> bool {
 /// malformed sequence and flush the buffered bytes back to residue —
 /// same observable behaviour as today for unterminated OSC, just
 /// bounded.
+#[cfg(not(test))]
 const PARTIAL_BUFFER_CAP_BYTES: usize = 100 * 1024 * 1024;
+#[cfg(test)]
+const PARTIAL_BUFFER_CAP_BYTES: usize = 1024 * 1024;
 
 const PASTE_START_MARKER: &[u8] = b"\x1b[200~";
 const PASTE_END_MARKER: &[u8] = b"\x1b[201~";
@@ -335,10 +436,14 @@ pub struct StdinAnsiParser {
     partial_csi: Vec<u8>,
     partial_paste: Vec<u8>,
     nested_frame_extractor: nested_session::NestedFrameExtractor,
+    terminal_name_extractor: TerminalNameExtractor,
     in_bracketed_paste: bool,
     startup_kitty_probe: StartupKittyProbe,
     startup_kitty_zlib_probe: StartupKittyProbe,
+    startup_grapheme_cluster_probe: StartupKittyProbe,
     partial_apc: Vec<u8>,
+    primary_da_answered: bool,
+    exit_draining: bool,
 }
 
 impl std::fmt::Debug for StdinAnsiParser {
@@ -361,11 +466,19 @@ impl StdinAnsiParser {
             partial_csi: Vec::new(),
             partial_paste: Vec::new(),
             nested_frame_extractor: nested_session::NestedFrameExtractor::new(),
+            terminal_name_extractor: TerminalNameExtractor::new(),
             in_bracketed_paste: false,
             startup_kitty_probe: StartupKittyProbe::NotSent,
             startup_kitty_zlib_probe: StartupKittyProbe::NotSent,
+            startup_grapheme_cluster_probe: StartupKittyProbe::NotSent,
             partial_apc: Vec::new(),
+            primary_da_answered: false,
+            exit_draining: false,
         }
+    }
+
+    pub fn expect_grapheme_cluster_mode_reply(&mut self) {
+        self.startup_grapheme_cluster_probe = StartupKittyProbe::AwaitingReply;
     }
 
     pub fn expect_kitty_probe_reply(&mut self) {
@@ -420,6 +533,30 @@ impl StdinAnsiParser {
             owner: BatchOwner::Zellij,
             sent_at: Instant::now(),
         });
+    }
+
+    pub fn begin_exit_drain(
+        &mut self,
+        expect_sentinel_reply: bool,
+    ) -> Option<std::sync::mpsc::Receiver<()>> {
+        self.exit_draining = true;
+        if !expect_sentinel_reply {
+            return None;
+        }
+        let (answered, sentinel_reply) = std::sync::mpsc::channel();
+        self.batches.push_back(QueryBatch {
+            owner: BatchOwner::ExitSentinel(answered),
+            sent_at: Instant::now(),
+        });
+        Some(sentinel_reply)
+    }
+
+    pub fn is_exit_draining(&self) -> bool {
+        self.exit_draining
+    }
+
+    pub fn host_answers_queries(&self) -> bool {
+        self.primary_da_answered || self.awaiting_replies()
     }
 
     pub fn awaiting_replies(&self) -> bool {
@@ -528,7 +665,11 @@ impl StdinAnsiParser {
         let (bytes, nested_frames) = self.nested_frame_extractor.extract(bytes);
         let bytes = &bytes[..];
         out.nested_frames = nested_frames;
-        let sanitized = self.extract_kitty_probe_reply(bytes, &mut out.replies);
+        let (bytes, terminal_name) = self.terminal_name_extractor.extract(bytes);
+        if let Some(terminal_name) = terminal_name {
+            out.replies.push(HostReply::TerminalName(terminal_name));
+        }
+        let sanitized = self.extract_kitty_probe_reply(&bytes, &mut out.replies);
         // Collect events first (borrow-splits the InputParser across the
         // callback and the post-processing mutations).
         let mut events = Vec::new();
@@ -592,16 +733,31 @@ impl StdinAnsiParser {
                             if let Some(reply) = HostReply::sixel_support_from_primary_da(&raw) {
                                 out.replies.push(reply);
                             }
+                            let closes_own_batch = !matches!(
+                                self.batches.front().map(|batch| &batch.owner),
+                                Some(BatchOwner::Pane(_))
+                            );
+                            if closes_own_batch
+                                && self.startup_grapheme_cluster_probe
+                                    == StartupKittyProbe::AwaitingReply
+                            {
+                                self.startup_grapheme_cluster_probe = StartupKittyProbe::Resolved;
+                                out.replies.push(HostReply::GraphemeClusterMode(0));
+                            }
                             // Primary-DA — the barrier. Close the slot and
                             // emit the completed forwarded reply if active.
-                            if let Some(QueryBatch {
-                                owner: BatchOwner::Pane(slot),
-                                ..
-                            }) = self.batches.pop_front()
-                            {
-                                if !slot.abandoned {
-                                    out.completed_forward = Some((slot.token, slot.reply_bytes));
-                                }
+                            self.primary_da_answered = true;
+                            match self.batches.pop_front().map(|batch| batch.owner) {
+                                Some(BatchOwner::Pane(slot)) => {
+                                    if !slot.abandoned {
+                                        out.completed_forward =
+                                            Some((slot.token, slot.reply_bytes));
+                                    }
+                                },
+                                Some(BatchOwner::ExitSentinel(answered)) => {
+                                    let _ = answered.send(());
+                                },
+                                _ => {},
                             }
                             // Primary-DA is NOT double-dispatched — it has
                             // no cached-state counterpart.
@@ -610,6 +766,18 @@ impl StdinAnsiParser {
                             let reply = HostReply::from_csi_report(&raw);
                             let is_theme_notification =
                                 matches!(reply, Some(HostReply::HostTerminalThemeChanged(_)));
+                            if let Some(HostReply::GraphemeClusterMode(value)) = reply {
+                                if let Some(slot) = self.collecting_forward_mut() {
+                                    slot.reply_bytes.extend_from_slice(&raw);
+                                } else if self.startup_grapheme_cluster_probe
+                                    == StartupKittyProbe::AwaitingReply
+                                {
+                                    self.startup_grapheme_cluster_probe =
+                                        StartupKittyProbe::Resolved;
+                                    out.replies.push(HostReply::GraphemeClusterMode(value));
+                                }
+                                continue;
+                            }
                             if let Some(reply) = reply {
                                 out.replies.push(reply);
                             }
@@ -654,6 +822,7 @@ impl StdinAnsiParser {
             || !self.partial_csi.is_empty()
             || !self.partial_paste.is_empty()
             || !self.nested_frame_extractor.partial_bytes().is_empty()
+            || !self.terminal_name_extractor.partial_bytes().is_empty()
             || !self.partial_apc.is_empty();
         out
     }
@@ -668,7 +837,17 @@ impl StdinAnsiParser {
     }
 
     fn classify_partial(&self) -> PendingPartial {
-        if !self.partial_paste.is_empty() || !self.partial_apc.is_empty() {
+        if !self.terminal_name_extractor.partial_bytes().is_empty() {
+            if self.terminal_name_extractor.partial_bytes().len()
+                <= TERMINAL_NAME_REPLY_HEADER.len()
+                && self.partial_paste.is_empty()
+                && self.partial_apc.is_empty()
+            {
+                PendingPartial::BareIntroducer
+            } else {
+                PendingPartial::ReplyInProgress
+            }
+        } else if !self.partial_paste.is_empty() || !self.partial_apc.is_empty() {
             PendingPartial::ReplyInProgress
         } else if self.partial_csi.is_empty()
             && self.partial_osc.is_empty()
@@ -701,7 +880,9 @@ impl StdinAnsiParser {
     fn take_fast_partial(&mut self) -> Vec<u8> {
         match self.pending_partial() {
             PendingPartial::LoneEsc | PendingPartial::BareIntroducer => {
-                if !self.nested_frame_extractor.partial_bytes().is_empty() {
+                if !self.terminal_name_extractor.partial_bytes().is_empty() {
+                    self.terminal_name_extractor.take_partial()
+                } else if !self.nested_frame_extractor.partial_bytes().is_empty() {
                     self.nested_frame_extractor.take_partial()
                 } else if !self.partial_osc.is_empty() {
                     std::mem::take(&mut self.partial_osc)
@@ -716,17 +897,20 @@ impl StdinAnsiParser {
     pub fn finalize_force(&mut self) -> Vec<u8> {
         self.in_bracketed_paste = false;
         let mut partial_nested_frame = self.nested_frame_extractor.take_partial();
+        let mut partial_terminal_name = self.terminal_name_extractor.take_partial();
         let mut out = Vec::with_capacity(
             self.partial_osc.len()
                 + self.partial_csi.len()
                 + self.partial_paste.len()
                 + partial_nested_frame.len()
+                + partial_terminal_name.len()
                 + self.partial_apc.len(),
         );
         out.append(&mut self.partial_osc);
         out.append(&mut self.partial_csi);
         out.append(&mut self.partial_paste);
         out.append(&mut partial_nested_frame);
+        out.append(&mut partial_terminal_name);
         out.append(&mut self.partial_apc);
         if !out.is_empty() {
             self.inner = InputParser::new();
