@@ -118,7 +118,9 @@ impl ClientOsApi for TestClientOsApi {
     ) {
     }
 
-    fn connect_to_server(&self, _path: &std::path::Path) {}
+    fn connect_to_server(&self, _path: &std::path::Path) -> std::io::Result<()> {
+        Ok(())
+    }
 
     fn load_palette(&self) -> Palette {
         Palette::default()
@@ -368,6 +370,7 @@ async fn test_stdin_forwarded_to_terminal_websocket() {
             connections,
             None,
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            true,
         )
         .await
     });
@@ -444,6 +447,7 @@ async fn test_terminal_output_written_to_stdout() {
             connections,
             None,
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            true,
         )
         .await
     });
@@ -521,6 +525,7 @@ async fn test_resize_signal_sends_control_message() {
             connections,
             None,
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            true,
         )
         .await
     });
@@ -614,6 +619,7 @@ async fn test_quit_signal_exits_loop() {
             connections,
             None,
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            true,
         )
         .await
     });
@@ -674,6 +680,7 @@ async fn test_websocket_close_exits_loop() {
             connections,
             None,
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            true,
         )
         .await
     });
@@ -739,6 +746,7 @@ async fn test_control_message_handling() {
             connections,
             None,
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            true,
         )
         .await
     });
@@ -852,6 +860,7 @@ async fn test_nested_ping_frame_is_answered_locally_and_stripped_from_forwarded_
             connections,
             None,
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            true,
         )
         .await
     });
@@ -911,6 +920,7 @@ async fn test_nested_announce_ack_is_relayed_over_control_websocket() {
             connections,
             None,
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            true,
         )
         .await
     });

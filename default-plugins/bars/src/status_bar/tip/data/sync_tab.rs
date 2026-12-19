@@ -1,25 +1,27 @@
-use ansi_term::{unstyled_len, ANSIString, ANSIStrings, Style};
+use crate::painting::{PaintStyle, Painted, PaintedLine};
+use crate::status_bar::unstyled_len;
 
 use crate::status_bar::{action_key, style_key_with_modifier, LinePart};
 use zellij_tile::prelude::{actions::Action, *};
 
 macro_rules! strings {
-    ($ANSIStrings:expr) => {{
-        let strings: &[ANSIString] = $ANSIStrings;
+    ($PaintedLine:expr) => {{
+        let strings: &[Painted] = $PaintedLine;
 
-        let ansi_strings = ANSIStrings(strings);
+        let ansi_strings = PaintedLine(strings);
 
         LinePart {
             part: format!("{}", ansi_strings),
             len: unstyled_len(&ansi_strings),
+            ..Default::default()
         }
     }};
 }
 
 pub fn sync_tab_full(help: &ModeInfo) -> LinePart {
     let mut bits = vec![
-        Style::new().paint(" Tip: "),
-        Style::new().paint("Sync a tab and write keyboard input to all its panes with "),
+        PaintStyle::new().paint(" Tip: "),
+        PaintStyle::new().paint("Sync a tab and write keyboard input to all its panes with "),
     ];
     bits.extend(add_keybinds(help));
     strings!(&bits)
@@ -27,20 +29,20 @@ pub fn sync_tab_full(help: &ModeInfo) -> LinePart {
 
 pub fn sync_tab_medium(help: &ModeInfo) -> LinePart {
     let mut bits = vec![
-        Style::new().paint(" Tip: "),
-        Style::new().paint("Sync input to panes in a tab with "),
+        PaintStyle::new().paint(" Tip: "),
+        PaintStyle::new().paint("Sync input to panes in a tab with "),
     ];
     bits.extend(add_keybinds(help));
     strings!(&bits)
 }
 
 pub fn sync_tab_short(help: &ModeInfo) -> LinePart {
-    let mut bits = vec![Style::new().paint(" Sync input in a tab with ")];
+    let mut bits = vec![PaintStyle::new().paint(" Sync input in a tab with ")];
     bits.extend(add_keybinds(help));
     strings!(&bits)
 }
 
-fn add_keybinds<'a>(help: &'a ModeInfo) -> Vec<ANSIString<'a>> {
+fn add_keybinds<'a>(help: &'a ModeInfo) -> Vec<Painted<'a>> {
     let to_tab = action_key(
         &help.get_mode_keybinds(),
         &[Action::SwitchToMode {
@@ -58,16 +60,12 @@ fn add_keybinds<'a>(help: &'a ModeInfo) -> Vec<ANSIString<'a>> {
     );
 
     if sync_tabs.is_empty() {
-        return vec![Style::new().bold().paint("UNBOUND")];
+        return vec![PaintStyle::new().bold().paint("UNBOUND")];
     }
 
     let mut bits = vec![];
-    bits.extend(style_key_with_modifier(&to_tab, &help.style.colors, None));
-    bits.push(Style::new().paint(", "));
-    bits.extend(style_key_with_modifier(
-        &sync_tabs,
-        &help.style.colors,
-        None,
-    ));
+    bits.extend(style_key_with_modifier(&to_tab));
+    bits.push(PaintStyle::new().paint(", "));
+    bits.extend(style_key_with_modifier(&sync_tabs));
     bits
 }

@@ -194,6 +194,26 @@ pub fn dump_specified_layout(layout: &str) -> std::io::Result<()> {
     }
 }
 
+pub fn specified_keybinds_text(name: &str) -> Option<String> {
+    crate::input::keybind_presets::builtin_keybind_preset_text(name)
+        .map(|text| text.to_owned())
+        .or_else(|| {
+            default_keybinds_dir()
+                .map(|dir| dir.join(add_layout_ext(name)))
+                .and_then(|path| fs::read_to_string(path).ok())
+        })
+}
+
+pub fn dump_specified_keybinds(name: &str) -> std::io::Result<()> {
+    match specified_keybinds_text(name) {
+        Some(text) => dump_asset(text.as_bytes()),
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            format!("Keybinding preset not found: {}", name),
+        )),
+    }
+}
+
 pub fn dump_specified_swap_layout(swap_layout: &str) -> std::io::Result<()> {
     if let Some(bundled_layout) = crate::distribution::builtin_layout(swap_layout) {
         return match bundled_layout.swap_layout {
@@ -276,6 +296,15 @@ pub struct Setup {
     #[clap(long, value_parser)]
     pub dump_swap_layout: Option<String>,
 
+    #[clap(
+        long,
+        value_name = "PRESET",
+        value_parser,
+        help = "Dump the specified keybinding preset to stdout"
+    )]
+    #[serde(default)]
+    pub dump_keybinds: Option<String>,
+
     /// Dump the builtin plugins to DIR or "DATA DIR" if unspecified
     #[clap(
         long,
@@ -293,6 +322,77 @@ pub struct Setup {
     /// Generates auto-start script for the specified shell
     #[clap(long, value_name = "SHELL", value_parser)]
     pub generate_auto_start: Option<String>,
+
+    #[clap(
+        long,
+        value_name = "DIR",
+        value_parser,
+        help = "Write man pages for zellij and each of its subcommands to DIR"
+    )]
+    #[serde(default)]
+    pub generate_man_pages: Option<PathBuf>,
+
+    /// Install the desktop entry, as the setup screen does: a launcher and icons on Linux, a
+    /// Start menu shortcut and an "Open Zellij here" Explorer item on Windows
+    #[clap(long, value_parser, conflicts_with_all = SETUP_ONLY_FLAGS)]
+    #[serde(default)]
+    pub install_desktop_entry: bool,
+
+    /// Remove the desktop entry Zellij installed, as the setup screen's Uninstall button does
+    #[clap(long, value_parser, conflicts_with_all = SETUP_ONLY_FLAGS)]
+    #[serde(default)]
+    pub uninstall_desktop_entry: bool,
+
+    /// Copy this Zellij to a permanent folder, or update an older Zellij that is already
+    /// installed, as the setup screen does
+    #[clap(long, value_parser, conflicts_with_all = SETUP_ONLY_FLAGS)]
+    #[serde(default)]
+    pub copy_to_permanent_folder: bool,
+
+    /// Replace a different file that is in the way of --copy-to-permanent-folder
+    #[clap(long, value_parser, requires = "copy_to_permanent_folder")]
+    #[serde(default)]
+    pub replace_existing: bool,
+
+    /// Make Zellij the default terminal, installing the desktop entry if it is missing, as the
+    /// setup screen does
+    #[clap(long, value_parser, conflicts_with_all = SETUP_ONLY_FLAGS)]
+    #[serde(default)]
+    pub make_default_terminal: bool,
+
+    /// Choose the keybinding preset (for example "unlock-first") and save it to the config file
+    #[clap(long, value_name = "PRESET", value_parser, conflicts_with_all = SETUP_ONLY_FLAGS)]
+    #[serde(default)]
+    pub keybinding_preset: Option<String>,
+}
+
+const SETUP_ONLY_FLAGS: [&str; 10] = [
+    "dump_config",
+    "clean",
+    "check",
+    "dump_layout",
+    "dump_swap_layout",
+    "dump_keybinds",
+    "dump_plugins",
+    "generate_completion",
+    "generate_auto_start",
+    "generate_man_pages",
+];
+
+impl Setup {
+    pub fn desktop_actions(&self) -> crate::desktop_integration::SetupActions {
+        crate::desktop_integration::SetupActions {
+            copy_to_permanent_folder: self.copy_to_permanent_folder,
+            install_desktop_entry: self.install_desktop_entry,
+            uninstall_desktop_entry: self.uninstall_desktop_entry,
+            make_default_terminal: self.make_default_terminal,
+        }
+    }
+    pub fn runs_setup_actions(&self) -> bool {
+        let actions = self.desktop_actions();
+        actions != crate::desktop_integration::SetupActions::default()
+            || self.keybinding_preset.is_some()
+    }
 }
 
 impl Setup {
@@ -310,25 +410,33 @@ impl Setup {
         // note that this can potentially exit the process
         Setup::handle_setup_commands(cli_args);
         let config = Config::try_from(cli_args)?;
-        let cli_config_options: Option<Options> =
-            if let Some(Command::Options(options)) = cli_args.command.clone() {
-                Some(options.into())
-            } else {
-                None
-            };
-
-        // the attach CLI command can also have its own Options, we need to merge them if they
-        // exist
-        let cli_config_options = merge_attach_command_options(cli_config_options, &cli_args);
+        let cli_config_options = command_line_options(cli_args);
 
         let mut config_without_layout = config.clone();
         let (layout_info, mut config) =
             Setup::parse_layout_and_override_config(cli_config_options.as_ref(), config, cli_args)?;
+        if let Some(keybinds_dir) = cli_config_options
+            .as_ref()
+            .and_then(|options| options.keybinds_dir.clone())
+        {
+            for config in [&mut config, &mut config_without_layout] {
+                config.keybinds_layers.keybinds_dir_override = Some(keybinds_dir.clone());
+                config.resolve_keybinds();
+            }
+        }
 
         let config_options =
             apply_themes_to_config(&mut config, cli_config_options.clone(), cli_args)?;
-        let config_options_without_layout =
-            apply_themes_to_config(&mut config_without_layout, cli_config_options, cli_args)?;
+        let config_options_without_layout = apply_themes_to_config(
+            &mut config_without_layout,
+            cli_config_options.clone(),
+            cli_args,
+        )?;
+        if let Some(cli_config_options) = cli_config_options.as_ref() {
+            for config in [&mut config, &mut config_without_layout] {
+                config.apply_command_line_keybinds(cli_config_options);
+            }
+        }
         fn apply_themes_to_config(
             config: &mut Config,
             cli_config_options: Option<Options>,
@@ -392,6 +500,11 @@ impl Setup {
             std::process::exit(0);
         }
 
+        if let Some(dir) = &self.generate_man_pages {
+            Self::generate_man_pages(dir)?;
+            std::process::exit(0);
+        }
+
         if let Some(layout) = &self.dump_layout {
             dump_specified_layout(&layout)?;
             std::process::exit(0);
@@ -399,6 +512,11 @@ impl Setup {
 
         if let Some(swap_layout) = &self.dump_swap_layout {
             dump_specified_swap_layout(swap_layout)?;
+            std::process::exit(0);
+        }
+
+        if let Some(keybinds) = &self.dump_keybinds {
+            dump_specified_keybinds(keybinds)?;
             std::process::exit(0);
         }
 
@@ -499,7 +617,7 @@ impl Setup {
                 .unwrap();
             }
         }
-        if let Some(config_dir) = config_dir {
+        if let Some(config_dir) = config_dir.clone() {
             writeln!(&mut message, "[CONFIG DIR]: \"{}\"", config_dir.display()).unwrap();
         } else {
             message.push_str("[CONFIG DIR]: Not Found\n");
@@ -567,6 +685,20 @@ impl Setup {
             )
             .unwrap();
         }
+        let keybinds_dir = config_options
+            .keybinds_dir
+            .clone()
+            .or_else(|| get_keybinds_dir(config_dir.clone()));
+        if let Some(keybinds_dir) = keybinds_dir {
+            writeln!(
+                &mut message,
+                "[KEYBINDS DIR]: \"{}\"",
+                keybinds_dir.display()
+            )
+            .unwrap();
+        } else {
+            message.push_str("[KEYBINDS DIR]: Not Found\n");
+        }
         if let Some(layout_dir) = layout_dir {
             writeln!(&mut message, "[LAYOUT DIR]: \"{}\"", layout_dir.display()).unwrap();
         } else {
@@ -596,7 +728,7 @@ impl Setup {
         .unwrap();
         message.push_str("[MOUSE INTERACTION]: \n");
         message.push_str(" Can be temporarily disabled through pressing the [SHIFT] key.\n");
-        message.push_str(" If that doesn't fix any issues consider to disable the mouse handling of zellij: 'zellij options --disable-mouse-mode'\n");
+        message.push_str(" If that doesn't fix any issues consider to disable the mouse handling of zellij: 'zellij options --mouse-mode false'\n");
 
         let default_editor = std::env::var("EDITOR")
             .or_else(|_| std::env::var("VISUAL"))
@@ -646,6 +778,84 @@ impl Setup {
             },
             _ => {},
         };
+    }
+
+    fn generate_man_pages(dir: &PathBuf) -> Result<()> {
+        fs::create_dir_all(dir)
+            .with_context(|| format!("failed to create man page folder {}", dir.display()))?;
+        let mut command = CliArgs::command_for_distribution().disable_help_subcommand(true);
+        command.build();
+        Self::write_man_page(&command, dir, false)?;
+        for subcommand in command.get_subcommands().filter(|s| !s.is_hide_set()) {
+            Self::write_man_page(subcommand, dir, true)?;
+        }
+        Ok(())
+    }
+
+    fn write_man_page(command: &clap::Command, dir: &PathBuf, with_nested: bool) -> Result<()> {
+        let man = clap_mangen::Man::new(command.clone());
+        let mut page = Vec::new();
+        man.render(&mut page)?;
+        if with_nested {
+            page = Self::name_subcommands_in_place(command, &page).into_bytes();
+            Self::append_nested_commands(command, &mut page)?;
+        }
+        let path = dir.join(man.get_filename());
+        fs::write(&path, page)
+            .with_context(|| format!("failed to write man page {}", path.display()))?;
+        Ok(())
+    }
+
+    fn name_subcommands_in_place(command: &clap::Command, page: &[u8]) -> String {
+        let parent = command
+            .get_display_name()
+            .unwrap_or_else(|| command.get_name())
+            .to_owned();
+        let mut page = String::from_utf8_lossy(page).into_owned();
+        for subcommand in command.get_subcommands().filter(|s| !s.is_hide_set()) {
+            let reference = format!("{}-{}(1)", parent, subcommand.get_name()).replace('-', "\\-");
+            let name = format!("\\fB{}\\fR", subcommand.get_name().replace('-', "\\-"));
+            page = page
+                .lines()
+                .map(|line| {
+                    if line == reference {
+                        name.as_str()
+                    } else {
+                        line
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+        }
+        page
+    }
+
+    fn append_nested_commands(command: &clap::Command, page: &mut Vec<u8>) -> Result<()> {
+        for subcommand in command.get_subcommands().filter(|s| !s.is_hide_set()) {
+            let man = clap_mangen::Man::new(subcommand.clone());
+            let mut section = Vec::new();
+            man.render_description_section(&mut section)?;
+            man.render_synopsis_section(&mut section)?;
+            man.render_options_section(&mut section)?;
+            let name = subcommand
+                .get_bin_name()
+                .unwrap_or_else(|| subcommand.get_name())
+                .to_uppercase();
+            writeln!(page, ".SH \"{}\"", name)?;
+            for line in String::from_utf8_lossy(&section).lines() {
+                if line.starts_with(".ie ") || line.starts_with(".el ") || line == ".SH DESCRIPTION"
+                {
+                    continue;
+                }
+                match line.strip_prefix(".SH ") {
+                    Some(heading) => writeln!(page, ".SS {}", heading)?,
+                    None => writeln!(page, "{}", line)?,
+                }
+            }
+            Self::append_nested_commands(subcommand, page)?;
+        }
+        Ok(())
     }
 
     fn generate_auto_start(shell: &str) {
@@ -730,26 +940,24 @@ impl Setup {
     }
 }
 
-fn merge_attach_command_options(
-    cli_config_options: Option<Options>,
-    cli_args: &CliArgs,
-) -> Option<Options> {
-    let cli_config_options = if let Some(Command::Sessions(Sessions::Attach { options, .. })) =
-        cli_args.command.clone()
-    {
-        match options.clone().as_deref() {
-            Some(SessionCommand::Options(options)) => match cli_config_options {
-                Some(cli_config_options) => {
-                    Some(cli_config_options.merge_from_cli(options.to_owned().into()))
-                },
-                None => Some(options.to_owned().into()),
-            },
-            _ => cli_config_options,
-        }
-    } else {
-        cli_config_options
+/// The options given on the command line: by `zellij options`, or by `attach` or `terminal`
+/// followed by `options`. A relative keybinds preset path is made absolute against the current
+/// directory.
+pub fn command_line_options(cli_args: &CliArgs) -> Option<Options> {
+    let attach_options = match &cli_args.command {
+        Some(Command::Sessions(Sessions::Attach { args, .. })) => args.options.as_deref(),
+        Some(Command::Terminal(terminal_args)) => terminal_args.attach.options.as_deref(),
+        _ => None,
     };
-    cli_config_options
+    let mut options = match (&cli_args.command, attach_options) {
+        (Some(Command::Options(options)), _) => options.clone(),
+        (_, Some(SessionCommand::Options(options))) => options.clone(),
+        _ => return None,
+    };
+    if let Ok(cwd) = std::env::current_dir() {
+        crate::input::keybind_presets::command_line_preset_relative_to(&mut options, &cwd);
+    }
+    Some(options)
 }
 
 #[cfg(test)]
@@ -760,6 +968,55 @@ mod setup_test {
     use crate::input::options::Options;
     use insta::assert_snapshot;
     use std::path::PathBuf;
+
+    fn attach_options_from_the_command_line(config: &str, args: &[&str]) -> Options {
+        use clap::Parser;
+
+        let config_dir = tempfile::tempdir().unwrap();
+        let config_file = config_dir.path().join("config.kdl");
+        std::fs::write(&config_file, config).unwrap();
+        let mut command_line = vec![
+            "zellij".to_owned(),
+            "--config".to_owned(),
+            config_file.display().to_string(),
+            "--config-dir".to_owned(),
+            config_dir.path().display().to_string(),
+            "attach".to_owned(),
+            "--create".to_owned(),
+            "a-session".to_owned(),
+            "options".to_owned(),
+        ];
+        command_line.extend(args.iter().map(|arg| arg.to_string()));
+        // Parsing the config needs more stack than a test thread has.
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(move || {
+                let cli_args = CliArgs::try_parse_from(command_line).unwrap();
+                Setup::from_cli_args(&cli_args).unwrap().2
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    }
+
+    #[test]
+    fn explicit_boolean_attach_options_win_over_the_config() {
+        let options = attach_options_from_the_command_line(
+            "mouse_mode true\npane_frames true\n",
+            &["--mouse-mode", "true", "--pane-frames", "false"],
+        );
+        assert_eq!(options.mouse_mode, Some(true));
+        assert_eq!(options.pane_frames, Some(false));
+    }
+
+    #[test]
+    fn a_relative_keybinds_preset_attach_option_is_resolved_against_the_current_directory() {
+        let options = attach_options_from_the_command_line("", &["--keybinds-preset", "./vim.kdl"]);
+        assert_eq!(
+            options.keybinds_preset.map(PathBuf::from),
+            Some(std::env::current_dir().unwrap().join("./vim.kdl"))
+        );
+    }
 
     #[test]
     fn default_config_with_no_cli_arguments() {

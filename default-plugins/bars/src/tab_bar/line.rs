@@ -1,23 +1,35 @@
-use ansi_term::ANSIStrings;
 use std::collections::BTreeMap;
-use unicode_width::UnicodeWidthStr;
 
+use crate::painting::{opaque_spacer, Ink, PaintStyle, PaintedLine};
+use crate::session_indicator::SessionIndicator;
 use crate::tab_bar::{LinePart, ARROW_SEPARATOR};
-use zellij_tile::prelude::actions::Action;
+use zellij_tile::graphemes::display_width;
 use zellij_tile::prelude::*;
-use zellij_tile_utils::style;
+
+pub(crate) const PREFIX_TEXT: &str = " Zellij ";
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TabLineHover {
+    pub new_tab_button: bool,
+    pub breadcrumb: bool,
+}
 
 fn get_current_title_len(current_title: &[LinePart]) -> usize {
     current_title.iter().map(|p| p.len).sum()
 }
 
-fn dim_style(bg: PaletteColor) -> ansi_term::Style {
-    ansi_term::Style::new()
-        .on(match bg {
-            PaletteColor::Rgb((r, g, b)) => ansi_term::Color::RGB(r, g, b),
-            PaletteColor::EightBit(c) => ansi_term::Color::Fixed(c),
-        })
-        .dimmed()
+fn dim_style() -> PaintStyle {
+    PaintStyle::new().dimmed()
+}
+
+fn more_tabs_ribbon(more_text: &str, dimmed: bool) -> String {
+    let ribbon = Text::from(more_text).unpadded();
+    let ribbon = if dimmed {
+        ribbon.italic_all().unbold_all()
+    } else {
+        ribbon
+    };
+    serialize_ribbon(&ribbon)
 }
 
 fn populate_tabs_in_tab_line(
@@ -25,7 +37,6 @@ fn populate_tabs_in_tab_line(
     tabs_after_active: &mut Vec<LinePart>,
     tabs_to_render: &mut Vec<LinePart>,
     cols: usize,
-    palette: Styling,
     capabilities: PluginCapabilities,
     dimmed: bool,
 ) {
@@ -40,7 +51,6 @@ fn populate_tabs_in_tab_line(
         let left_more_tab_index = left_count.saturating_sub(1);
         let collapsed_left = left_more_message(
             left_count,
-            palette,
             tab_separator(capabilities),
             left_more_tab_index,
             dimmed,
@@ -49,7 +59,6 @@ fn populate_tabs_in_tab_line(
         let right_more_tab_index = left_count + tabs_to_render.len();
         let collapsed_right = right_more_message(
             right_count,
-            palette,
             tab_separator(capabilities),
             right_more_tab_index,
             dimmed,
@@ -111,7 +120,6 @@ fn populate_tabs_in_tab_line(
 
 fn left_more_message(
     tab_count_to_the_left: usize,
-    palette: Styling,
     separator: &str,
     tab_index: usize,
     dimmed: bool,
@@ -124,23 +132,9 @@ fn left_more_message(
     } else {
         " ← +many ".to_string()
     };
-    let more_text_len = more_text.width() + 2 * separator.width();
-    let (text_color, sep_color) = (
-        palette.ribbon_unselected.base,
-        palette.text_unselected.background,
-    );
-    let text_style = if dimmed {
-        style!(text_color, palette.ribbon_unselected.background).italic()
-    } else {
-        style!(text_color, palette.ribbon_unselected.background).bold()
-    };
-    let left_separator = style!(sep_color, palette.ribbon_unselected.background).paint(separator);
-    let more_styled_text = text_style.paint(more_text);
-    let right_separator = style!(palette.ribbon_unselected.background, sep_color).paint(separator);
-    let more_styled_text =
-        ANSIStrings(&[left_separator, more_styled_text, right_separator]).to_string();
+    let more_text_len = display_width(&more_text) + 2 * display_width(separator);
     LinePart {
-        part: more_styled_text,
+        part: more_tabs_ribbon(&more_text, dimmed),
         len: more_text_len,
         tab_index: Some(tab_index),
     }
@@ -148,7 +142,6 @@ fn left_more_message(
 
 fn right_more_message(
     tab_count_to_the_right: usize,
-    palette: Styling,
     separator: &str,
     tab_index: usize,
     dimmed: bool,
@@ -161,23 +154,9 @@ fn right_more_message(
     } else {
         " +many → ".to_string()
     };
-    let more_text_len = more_text.width() + 2 * separator.width();
-    let (text_color, sep_color) = (
-        palette.ribbon_unselected.base,
-        palette.text_unselected.background,
-    );
-    let text_style = if dimmed {
-        style!(text_color, palette.ribbon_unselected.background).italic()
-    } else {
-        style!(text_color, palette.ribbon_unselected.background).bold()
-    };
-    let left_separator = style!(sep_color, palette.ribbon_unselected.background).paint(separator);
-    let more_styled_text = text_style.paint(more_text);
-    let right_separator = style!(palette.ribbon_unselected.background, sep_color).paint(separator);
-    let more_styled_text =
-        ANSIStrings(&[left_separator, more_styled_text, right_separator]).to_string();
+    let more_text_len = display_width(&more_text) + 2 * display_width(separator);
     LinePart {
-        part: more_styled_text,
+        part: more_tabs_ribbon(&more_text, dimmed),
         len: more_text_len,
         tab_index: Some(tab_index),
     }
@@ -185,24 +164,22 @@ fn right_more_message(
 
 fn tab_line_prefix(
     session_name: Option<&str>,
-    palette: Styling,
     cols: usize,
     dimmed: bool,
     breadcrumb_ancestry: &[String],
+    breadcrumb_hovered: bool,
 ) -> (Vec<LinePart>, Option<(usize, usize)>) {
-    let prefix_text = " Zellij ".to_string();
+    let prefix_text = PREFIX_TEXT.to_string();
 
-    let running_text_len = prefix_text.chars().count();
-    let text_color = palette.text_unselected.base;
-    let bg_color = palette.text_unselected.background;
+    let running_text_len = display_width(&prefix_text);
     let prefix_style = if dimmed {
-        dim_style(bg_color)
+        dim_style()
     } else {
-        style!(text_color, bg_color).bold()
+        PaintStyle::new().fg(Ink::Base).bold()
     };
     let prefix_styled_text = prefix_style.paint(prefix_text);
     let mut parts = vec![LinePart {
-        part: prefix_styled_text.to_string(),
+        part: PaintedLine(&[prefix_styled_text]).opaque(),
         len: running_text_len,
         tab_index: None,
     }];
@@ -210,42 +187,46 @@ fn tab_line_prefix(
     if !breadcrumb_ancestry.is_empty() {
         if let Some(name) = session_name {
             let ancestor_text = format!("({} ▸ ", breadcrumb_ancestry.join(" ▸ "));
-            let ancestor_len = ancestor_text.width();
+            let ancestor_len = display_width(&ancestor_text);
             let name_text = name.to_string();
-            let name_len = name_text.width();
+            let name_len = display_width(&name_text);
             let closing_text = ") ".to_string();
-            let closing_len = closing_text.width();
+            let closing_len = display_width(&closing_text);
             let ancestor_style = if dimmed {
-                dim_style(bg_color)
+                dim_style()
             } else {
-                style!(text_color, bg_color).italic()
+                PaintStyle::new().fg(Ink::Base).italic()
             };
             let name_style = if dimmed {
-                dim_style(bg_color)
+                dim_style()
+            } else if breadcrumb_hovered {
+                PaintStyle::new().fg(Ink::Emphasis(0)).bold().italic()
             } else {
-                style!(palette.text_unselected.emphasis_0, bg_color).bold()
+                PaintStyle::new().fg(Ink::Emphasis(0)).bold()
             };
             let closing_style = if dimmed {
-                dim_style(bg_color)
+                dim_style()
+            } else if breadcrumb_hovered {
+                PaintStyle::new().fg(Ink::Base).bold().italic()
             } else {
-                style!(text_color, bg_color).bold()
+                PaintStyle::new().fg(Ink::Base).bold()
             };
             if cols.saturating_sub(running_text_len) >= ancestor_len + name_len + closing_len {
                 let ancestor_start = running_text_len;
                 let ancestor_end = ancestor_start + ancestor_len;
                 breadcrumb_range = Some((ancestor_start, ancestor_end));
                 parts.push(LinePart {
-                    part: ancestor_style.paint(ancestor_text).to_string(),
+                    part: PaintedLine(&[ancestor_style.paint(ancestor_text)]).opaque(),
                     len: ancestor_len,
                     tab_index: None,
                 });
                 parts.push(LinePart {
-                    part: name_style.paint(name_text).to_string(),
+                    part: PaintedLine(&[name_style.paint(name_text)]).opaque(),
                     len: name_len,
                     tab_index: None,
                 });
                 parts.push(LinePart {
-                    part: closing_style.paint(closing_text).to_string(),
+                    part: PaintedLine(&[closing_style.paint(closing_text)]).opaque(),
                     len: closing_len,
                     tab_index: None,
                 });
@@ -255,11 +236,11 @@ fn tab_line_prefix(
     }
     if let Some(name) = session_name {
         let name_part = format!("({}) ", name);
-        let name_part_len = name_part.width();
+        let name_part_len = display_width(&name_part);
         let name_part_styled_text = prefix_style.paint(name_part);
         if cols.saturating_sub(running_text_len) >= name_part_len {
             parts.push(LinePart {
-                part: name_part_styled_text.to_string(),
+                part: PaintedLine(&[name_part_styled_text]).opaque(),
                 len: name_part_len,
                 tab_index: None,
             })
@@ -281,21 +262,18 @@ pub fn tab_line(
     mut all_tabs: Vec<LinePart>,
     active_tab_index: usize,
     cols: usize,
-    palette: Styling,
     capabilities: PluginCapabilities,
     hide_session_name: bool,
-    tab_info: Option<&TabInfo>,
-    mode_info: &ModeInfo,
-    hide_swap_layout_indicator: bool,
-    background: &PaletteColor,
+    session_indicator: &SessionIndicator,
     active_pane_scroll: Option<(usize, usize)>,
     hint: Option<&BTreeMap<usize, StyledText>>,
     is_alternate_tab: bool,
-    new_tab_button_is_hovered: bool,
+    hover: TabLineHover,
     dimmed: bool,
     breadcrumb_ancestry: &[String],
 ) -> (
     Vec<LinePart>,
+    Option<(usize, usize)>,
     Option<(usize, usize)>,
     Option<(usize, usize)>,
 ) {
@@ -306,37 +284,64 @@ pub fn tab_line(
     } else {
         tabs_before_active.pop().unwrap()
     };
-    let (mut prefix, breadcrumb_range) = match hide_session_name {
-        true => tab_line_prefix(None, palette, cols, dimmed, &[]),
-        false => tab_line_prefix(session_name, palette, cols, dimmed, breadcrumb_ancestry),
+    let (mut prefix, mut breadcrumb_range) = match hide_session_name {
+        true => tab_line_prefix(None, cols, dimmed, &[], false),
+        false => tab_line_prefix(
+            session_name,
+            cols,
+            dimmed,
+            breadcrumb_ancestry,
+            hover.breadcrumb,
+        ),
     };
-
-    let mut swap_layout_indicator = if hide_swap_layout_indicator {
-        None
-    } else {
-        tab_info.and_then(|tab_info| {
-            swap_layout_status(
-                &tab_info.active_swap_layout_name,
-                tab_info.is_swap_layout_dirty,
-                mode_info,
-                !capabilities.arrow_fonts,
-                dimmed,
-            )
-        })
-    };
-    if swap_layout_indicator.is_none() {
-        swap_layout_indicator =
-            active_pane_scroll.map(|scroll| scroll_status(scroll, palette, dimmed));
+    if get_current_title_len(&prefix) + active_tab.len > cols {
+        let (short_prefix, short_breadcrumb_range) =
+            tab_line_prefix(None, cols, dimmed, &[], false);
+        prefix = short_prefix;
+        breadcrumb_range = short_breadcrumb_range;
     }
 
     let prefix_len = get_current_title_len(&prefix);
+    let indicator_budget = cols.saturating_sub(prefix_len + active_tab.len);
+    let mut scroll_part = active_pane_scroll
+        .filter(|(position, _)| *position > 0)
+        .map(|scroll| scroll_status(scroll, dimmed));
+    let scroll_len = scroll_part.as_ref().map(|s| s.len + 1).unwrap_or(0);
+    let mut session_indicator_text = match session_indicator.fitting_variant(
+        indicator_budget.saturating_sub(scroll_len),
+        capabilities.arrow_fonts,
+    ) {
+        Some(text) if scroll_part.is_some() => Some(text),
+        _ => {
+            let text =
+                session_indicator.fitting_variant(indicator_budget, capabilities.arrow_fonts);
+            if text.is_some() {
+                scroll_part = None;
+            }
+            text
+        },
+    };
+    let mut swap_layout_indicator = match session_indicator_text.as_ref() {
+        Some(text) => Some(LinePart {
+            part: String::new(),
+            len: SessionIndicator::width_of(text)
+                + scroll_part.as_ref().map(|s| s.len + 1).unwrap_or(0),
+            tab_index: None,
+        }),
+        None => scroll_part.take(),
+    };
+
     let hint_budget = cols.saturating_sub(prefix_len + active_tab.len);
     if let Some(hint_part) = hint.and_then(|hint| hint_line_part(hint, hint_budget, dimmed)) {
         swap_layout_indicator = Some(hint_part);
+        session_indicator_text = None;
+        scroll_part = None;
     }
     let indicator_len = swap_layout_indicator.as_ref().map(|s| s.len).unwrap_or(0);
     if indicator_len > 0 && prefix_len + active_tab.len + indicator_len > cols {
         swap_layout_indicator = None;
+        session_indicator_text = None;
+        scroll_part = None;
     }
 
     let non_tab_len = prefix_len + swap_layout_indicator.as_ref().map(|s| s.len).unwrap_or(0);
@@ -348,34 +353,20 @@ pub fn tab_line(
         &mut tabs_after_active,
         &mut tabs_to_render,
         cols.saturating_sub(non_tab_len),
-        palette,
         capabilities,
         dimmed,
     );
     prefix.append(&mut tabs_to_render);
-    prefix.append(&mut vec![LinePart {
-        part: match background {
-            PaletteColor::Rgb((r, g, b)) => format!("\u{1b}[48;2;{};{};{}m\u{1b}[0K", r, g, b),
-            PaletteColor::EightBit(color) => format!("\u{1b}[48;5;{}m\u{1b}[0K", color),
-        },
-        len: 0,
-        tab_index: None,
-    }]);
 
     let supports_arrow_fonts = !capabilities.arrow_fonts;
-    let new_tab_button_background = if supports_arrow_fonts {
-        if new_tab_button_is_hovered {
-            palette.ribbon_unselected.emphasis_1
-        } else {
-            palette.ribbon_unselected.background
-        }
-    } else if is_alternate_tab {
-        palette.ribbon_unselected.emphasis_1
+    let new_tab_button_hovered = if hover.new_tab_button {
+        true
+    } else if supports_arrow_fonts {
+        false
     } else {
-        palette.ribbon_unselected.background
+        is_alternate_tab
     };
-    let new_tab_button =
-        new_tab_button_line_part(palette, capabilities, new_tab_button_background, dimmed);
+    let new_tab_button = new_tab_button_line_part(capabilities, new_tab_button_hovered, dimmed);
     let used = prefix.iter().map(|p| p.len).sum::<usize>();
     let current_indicator_len = swap_layout_indicator.as_ref().map(|s| s.len).unwrap_or(0);
     let room = cols
@@ -390,56 +381,46 @@ pub fn tab_line(
         None
     };
 
+    let mut session_indicator_range = None;
     if let Some(mut swap_layout_indicator) = swap_layout_indicator.take() {
         let remaining_space = cols
             .saturating_sub(prefix.iter().fold(0, |len, part| len + part.len))
             .saturating_sub(swap_layout_indicator.len);
-        let mut padding = String::new();
-        let mut padding_len = 0;
-        for _ in 0..remaining_space {
-            padding.push_str(
-                &style!(
-                    palette.text_unselected.background,
-                    palette.text_unselected.background
-                )
-                .paint(" ")
-                .to_string(),
+        if let Some(text) = session_indicator_text.as_ref() {
+            let (scroll_text, scroll_width) = match scroll_part.as_ref() {
+                Some(scroll) => (
+                    format!("{}{}", scroll.part, opaque_spacer(1)),
+                    scroll.len + 1,
+                ),
+                None => (String::new(), 0),
+            };
+            let start =
+                prefix.iter().fold(0, |len, part| len + part.len) + remaining_space + scroll_width;
+            swap_layout_indicator.part = format!(
+                "{}{}",
+                scroll_text,
+                session_indicator.render(text, start, 0, capabilities.arrow_fonts)
             );
-            padding_len += 1;
+            session_indicator_range = Some((start, start + SessionIndicator::width_of(text)));
         }
-        swap_layout_indicator.part = format!("{}{}", padding, swap_layout_indicator.part);
-        swap_layout_indicator.len += padding_len;
+        let padding = opaque_spacer(remaining_space);
+        let padding_len = remaining_space;
+        if padding_len > 0 {
+            prefix.push(LinePart {
+                part: padding,
+                len: padding_len,
+                tab_index: None,
+            });
+        }
         prefix.push(swap_layout_indicator);
     }
 
-    (prefix, new_tab_button_range, breadcrumb_range)
-}
-
-fn swap_layout_status(
-    swap_layout_name: &Option<String>,
-    is_swap_layout_dirty: bool,
-    mode_info: &ModeInfo,
-    supports_arrow_fonts: bool,
-    dimmed: bool,
-) -> Option<LinePart> {
-    match swap_layout_name {
-        Some(swap_layout_name) => {
-            let mode_keybinds = mode_info.get_mode_keybinds();
-            let prev_next_keys = action_key_group(
-                &mode_keybinds,
-                &[&[Action::PreviousSwapLayout], &[Action::NextSwapLayout]],
-            );
-            let mut text = style_key_with_modifier(&prev_next_keys, Some(0), dimmed);
-            text.append(&ribbon_as_line_part(
-                &swap_layout_name.to_uppercase(),
-                !is_swap_layout_dirty,
-                supports_arrow_fonts,
-                dimmed,
-            ));
-            Some(text)
-        },
-        None => None,
-    }
+    (
+        prefix,
+        new_tab_button_range,
+        breadcrumb_range,
+        session_indicator_range,
+    )
 }
 
 fn hint_line_part(
@@ -451,7 +432,7 @@ fn hint_line_part(
         .range(..=max_len)
         .next_back()
         .map(|(_width, styled_text)| styled_text)?;
-    let len = fitting_variant.text.width();
+    let len = display_width(&fitting_variant.text);
     let text = if dimmed {
         Text::from(fitting_variant.clone()).disabled()
     } else {
@@ -465,206 +446,40 @@ fn hint_line_part(
     })
 }
 
-fn scroll_status(scroll: (usize, usize), palette: Styling, dimmed: bool) -> LinePart {
+fn scroll_status(scroll: (usize, usize), dimmed: bool) -> LinePart {
     let (position, length) = scroll;
     let text = format!("[ SCROLL {}/{} ]", position, length);
-    let text_color = palette.text_unselected.base;
-    let bg_color = palette.text_unselected.background;
     let text_style = if dimmed {
-        style!(text_color, bg_color).italic()
+        PaintStyle::new().fg(Ink::Base).italic()
     } else {
-        style!(text_color, bg_color).bold()
+        PaintStyle::new().fg(Ink::Base).bold()
     };
-    let styled_text = text_style.paint(&text);
     LinePart {
-        part: styled_text.to_string(),
-        len: text.width(),
+        part: PaintedLine(&[text_style.paint(&text)]).opaque(),
+        len: display_width(&text),
         tab_index: None,
     }
 }
 
 fn new_tab_button_line_part(
-    palette: Styling,
     capabilities: PluginCapabilities,
-    background_color: PaletteColor,
+    hovered: bool,
     dimmed: bool,
 ) -> LinePart {
     let separator = tab_separator(capabilities);
-    let separator_width = separator.width();
-    let foreground_color = palette.ribbon_unselected.base;
-    let separator_fill_color = palette.text_unselected.background;
-    let background_color = if dimmed {
-        palette.ribbon_unselected.background
-    } else {
-        background_color
-    };
-    let text_style = if dimmed {
-        style!(foreground_color, background_color).italic()
-    } else {
-        style!(foreground_color, background_color).bold()
-    };
-    let left_separator = style!(separator_fill_color, background_color).paint(separator);
-    let right_separator = style!(background_color, separator_fill_color).paint(separator);
+    let separator_width = display_width(separator);
     let text = "+";
-    let styled_text = text_style.paint(format!(" {} ", text));
-    let part = ANSIStrings(&[left_separator, styled_text, right_separator]).to_string();
-    let len = text.width() + (separator_width * 2) + 2;
-    LinePart {
-        part,
-        len,
-        tab_index: None,
-    }
-}
-
-pub fn ribbon_as_line_part(
-    text: &str,
-    is_selected: bool,
-    supports_arrow_fonts: bool,
-    dimmed: bool,
-) -> LinePart {
-    let ribbon_text = if dimmed {
-        Text::new(text).disabled()
-    } else if is_selected {
-        Text::new(text).selected()
+    let ribbon = Text::from(format!(" {} ", text)).unpadded();
+    let ribbon = if dimmed {
+        ribbon.italic_all().unbold_all()
+    } else if hovered {
+        ribbon.hovered()
     } else {
-        Text::new(text)
-    };
-    let part = serialize_ribbon(&ribbon_text);
-    let mut len = text.width() + 2;
-    if supports_arrow_fonts {
-        len += 2;
+        ribbon
     };
     LinePart {
-        part,
-        len,
+        part: serialize_ribbon(&ribbon),
+        len: display_width(text) + (separator_width * 2) + 2,
         tab_index: None,
     }
-}
-
-pub fn style_key_with_modifier(
-    keyvec: &[KeyWithModifier],
-    color_index: Option<usize>,
-    dimmed: bool,
-) -> LinePart {
-    if keyvec.is_empty() {
-        return LinePart::default();
-    }
-
-    let common_modifiers = get_common_modifiers(keyvec.iter().collect());
-
-    let no_common_modifier = common_modifiers.is_empty();
-    let modifier_str = common_modifiers
-        .iter()
-        .map(|m| m.to_string())
-        .collect::<Vec<_>>()
-        .join("-");
-
-    let key = keyvec
-        .iter()
-        .map(|key| {
-            if no_common_modifier || keyvec.len() == 1 {
-                format!("{}", key)
-            } else {
-                format!("{}", key.strip_common_modifiers(&common_modifiers))
-            }
-        })
-        .collect::<Vec<String>>();
-
-    let key_string = key.join("");
-    let key_separator = match &key_string[..] {
-        "HJKL" => "",
-        "hjkl" => "",
-        "←↓↑→" => "",
-        "←→" => "",
-        "↓↑" => "",
-        "[]" => "",
-        _ => "|",
-    };
-
-    if no_common_modifier || key.len() == 1 {
-        let key_string_text = format!(" {} ", key.join(key_separator));
-        let text = if dimmed {
-            Text::new(&key_string_text).disabled().opaque()
-        } else if let Some(color_index) = color_index {
-            Text::new(&key_string_text)
-                .color_range(color_index, ..)
-                .opaque()
-        } else {
-            Text::new(&key_string_text).opaque()
-        };
-        LinePart {
-            part: serialize_text(&text),
-            len: key_string_text.width(),
-            ..Default::default()
-        }
-    } else {
-        let key_string_without_modifier = format!("{}", key.join(key_separator));
-        let key_string_text = format!(" {} <{}> ", modifier_str, key_string_without_modifier);
-        let text = if dimmed {
-            Text::new(&key_string_text).disabled().opaque()
-        } else if let Some(color_index) = color_index {
-            Text::new(&key_string_text)
-                .color_range(color_index, ..modifier_str.width() + 1)
-                .color_range(
-                    color_index,
-                    modifier_str.width() + 3
-                        ..modifier_str.width() + 3 + key_string_without_modifier.width(),
-                )
-                .opaque()
-        } else {
-            Text::new(&key_string_text).opaque()
-        };
-        LinePart {
-            part: serialize_text(&text),
-            len: key_string_text.width(),
-            ..Default::default()
-        }
-    }
-}
-
-pub fn get_common_modifiers(mut keyvec: Vec<&KeyWithModifier>) -> Vec<KeyModifier> {
-    if keyvec.is_empty() {
-        return vec![];
-    }
-    let mut common_modifiers = keyvec.pop().unwrap().key_modifiers.clone();
-    for key in keyvec {
-        common_modifiers = common_modifiers
-            .intersection(&key.key_modifiers)
-            .cloned()
-            .collect();
-    }
-    common_modifiers.into_iter().collect()
-}
-
-pub fn action_key_group(
-    keymap: &[(KeyWithModifier, Vec<Action>)],
-    actions: &[&[Action]],
-) -> Vec<KeyWithModifier> {
-    let mut ret = vec![];
-    for action in actions {
-        ret.extend(action_key(keymap, action));
-    }
-    ret
-}
-
-pub fn action_key(
-    keymap: &[(KeyWithModifier, Vec<Action>)],
-    action: &[Action],
-) -> Vec<KeyWithModifier> {
-    keymap
-        .iter()
-        .filter_map(|(key, acvec)| {
-            let matching = acvec
-                .iter()
-                .zip(action)
-                .filter(|(a, b)| a.shallow_eq(b))
-                .count();
-
-            if matching == acvec.len() && matching == action.len() {
-                Some(key.clone())
-            } else {
-                None
-            }
-        })
-        .collect::<Vec<KeyWithModifier>>()
 }

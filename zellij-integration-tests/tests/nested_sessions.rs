@@ -27,7 +27,9 @@ fn prompt_count(grid_snapshot: &GridSnapshot) -> usize {
 }
 
 fn session_mode_bar_settled(grid_snapshot: &GridSnapshot) -> bool {
-    last_line_contains(grid_snapshot, "SESSION") && last_line_contains(grid_snapshot, "Detach")
+    last_line_contains(grid_snapshot, "SESSION")
+        && (last_line_contains(grid_snapshot, "Next")
+            || last_line_contains(grid_snapshot, "next item"))
 }
 
 fn last_line_contains(grid_snapshot: &GridSnapshot, needle: &str) -> bool {
@@ -367,6 +369,7 @@ fn focus_host_session_binding_returns_control_to_host() {
                 && host_grid.contains("Pane #2")
                 && prompt_count(host_grid) == 1
                 && host_own_tab_bar_settled(host_grid, &guest_session_name)
+                && host_grid.cursor_is_at(col(0).row(3))
         },
     );
     assert_snapshot!(
@@ -1032,8 +1035,8 @@ fn host_chrome_restores_exactly_after_ascend() {
         "host chrome rows restore exactly after ascend"
     );
 
-    nested.guest.quit();
-    nested.host.quit();
+    nested.guest.kill_session();
+    nested.host.kill_session();
 }
 
 #[test]
@@ -1596,4 +1599,45 @@ fn a_guest_sessions_kitty_probe_is_answered_by_its_host_pane() {
                 .any(|window| window == b"\x1b_Gi=31;")
         },
     );
+}
+
+#[test]
+fn a_guest_that_switches_sessions_asks_its_host_again_and_announces_the_new_session() {
+    let other = zellij_integration_tests::TestRunner::new(TERMINAL_SIZE)
+        .skip_concurrency_slot()
+        .start_in_background();
+    let other_name = other.session_name().to_owned();
+    let mut nested = NestedHarness::start(TERMINAL_SIZE);
+    nested.wait_for_guest_to_announce();
+    nested.wait_for_host_to_acknowledge_guest();
+    nested.guest.wait_for_app_load();
+
+    let since = nested.mark_guest_to_host();
+    nested
+        .guest
+        .main_client()
+        .send_action(zellij_utils::input::actions::Action::SwitchSession {
+            name: other_name.clone(),
+            tab_position: None,
+            pane_id: None,
+            layout: None,
+            cwd: None,
+            close_current: false,
+        });
+    let (_, previous) = nested.follow_guest_switch_into(other);
+
+    nested.guest_to_host().wait_for_after(
+        since,
+        "the switched guest to announce the session it switched to",
+        |message| {
+            matches!(
+                message,
+                NestedSessionMessage::Announce { session_name, .. } if session_name == &other_name
+            )
+        },
+    );
+
+    drop(previous);
+    nested.guest.quit();
+    nested.host.quit();
 }

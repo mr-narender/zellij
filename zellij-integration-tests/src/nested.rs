@@ -7,9 +7,13 @@ use crossbeam::channel::{Receiver, Sender};
 use zellij_utils::nested_session::{decode_payload, NestedFrameExtractor, NestedSessionMessage};
 
 use crate::client_screen::GridSnapshot;
+use crate::client_screen::HostTerminal;
+use crate::deadline::{ProgressDeadline, NESTED_FRAME_PROGRESS};
+use crate::fake_client_os_api::FakeClientHandle;
 use crate::fake_pty::FakePtyHandle;
-use crate::runner::{GuestResizer, TestRunner, TestSession};
+use crate::runner::{BackgroundTestSession, GuestResizer, TestRunner, TestSession};
 use crate::Size;
+use zellij_utils::data::ConnectToSession;
 
 pub fn host_chrome_undimmed_after_guest_exit(host_grid: &GridSnapshot) -> bool {
     !host_grid.line_has_dim("Pane #2") && host_grid.char_dim_of("test-").map_or(true, |dim| !dim)
@@ -141,29 +145,34 @@ impl FrameLog {
         what: &str,
         mut matcher: impl FnMut(&NestedSessionMessage) -> bool,
     ) {
-        let deadline = Instant::now() + crate::default_timeout();
+        let mut deadline = ProgressDeadline::starting_now(NESTED_FRAME_PROGRESS);
         let mut messages = self.inner.messages.lock().unwrap();
         loop {
             if messages.iter().skip(since).any(|message| matcher(message)) {
                 return;
             }
             let now = Instant::now();
-            if now >= deadline {
+            if let Some(tripped) = deadline.tripped(now) {
                 panic!(
-                    "timed out waiting for nested frame: {} (after frame index {})\nframes seen: {:?}\n=== zellij log tail ({}) ===\n{}",
+                    "timed out waiting for nested frame: {} (after frame index {})\n{}\nframes seen: {:?}\n=== zellij log tail ({}) ===\n{}",
                     what,
                     since,
+                    tripped,
                     *messages,
                     crate::test_env::log_file_path().display(),
                     crate::test_env::log_tail(40),
                 );
             }
+            let frames_seen = messages.len();
             let (guard, _) = self
                 .inner
                 .signal
-                .wait_timeout(messages, deadline - now)
+                .wait_timeout(messages, deadline.remaining(now))
                 .unwrap();
             messages = guard;
+            if messages.len() != frames_seen {
+                deadline.note_progress(Instant::now());
+            }
         }
     }
 }
@@ -172,6 +181,7 @@ pub struct NestedHarness {
     pub host: TestSession,
     pub guest: TestSession,
     pub host_pane: FakePtyHandle,
+    guest_terminal: GuestTerminal,
     guest_to_host: FrameLog,
     host_to_guest: FrameLog,
     frozen: Arc<AtomicBool>,
@@ -189,8 +199,25 @@ fn set_nested_timing_env() {
     );
 }
 
+#[derive(Clone)]
+struct GuestTerminal {
+    stdout_tap: Sender<Vec<u8>>,
+    stdin_target: Arc<Mutex<Sender<Vec<u8>>>>,
+}
+
+impl GuestTerminal {
+    fn attach(&self, client: &FakeClientHandle) {
+        client
+            .client_screen
+            .set_host_terminal(HostTerminal::Manual, client.stdin_tx.clone());
+        client.client_screen.set_stdout_tap(self.stdout_tap.clone());
+        *self.stdin_target.lock().unwrap() = client.stdin_tx.clone();
+    }
+}
+
 struct GuestBridge {
     guest: TestSession,
+    guest_terminal: GuestTerminal,
     guest_to_host: FrameLog,
     host_to_guest: FrameLog,
     forwarders: Vec<JoinHandle<()>>,
@@ -220,12 +247,15 @@ fn bridge_guest_into_pane_for_host_with_config(
         rows: guest_rows as usize,
     })
     .with_config(guest_config_kdl)
-    .with_stdout_tap(guest_stdout_tx)
+    .with_stdout_tap(guest_stdout_tx.clone())
     .skip_concurrency_slot()
     .start();
 
     let host_stdin_rx = host_pane.tap_stdin();
-    let guest_stdin_tx = guest.stdin_sender();
+    let guest_terminal = GuestTerminal {
+        stdout_tap: guest_stdout_tx,
+        stdin_target: Arc::new(Mutex::new(guest.stdin_sender())),
+    };
     let guest_resizer = guest.resize_sender();
 
     let guest_to_host = FrameLog::default();
@@ -238,12 +268,17 @@ fn bridge_guest_into_pane_for_host_with_config(
             frozen,
             guest_to_host.clone(),
         ),
-        spawn_host_to_guest(host_stdin_rx, guest_stdin_tx, host_to_guest.clone()),
+        spawn_host_to_guest(
+            host_stdin_rx,
+            guest_terminal.stdin_target.clone(),
+            host_to_guest.clone(),
+        ),
         spawn_pane_resize_to_guest(host_pane.clone(), guest_resizer, guest_cols, guest_rows),
     ];
 
     GuestBridge {
         guest,
+        guest_terminal,
         guest_to_host,
         host_to_guest,
         forwarders,
@@ -282,6 +317,7 @@ impl NestedHarness {
         NestedHarness {
             host,
             guest: bridge.guest,
+            guest_terminal: bridge.guest_terminal,
             host_pane,
             guest_to_host: bridge.guest_to_host,
             host_to_guest: bridge.host_to_guest,
@@ -304,6 +340,15 @@ impl NestedHarness {
 
     pub fn mark_guest_to_host(&self) -> usize {
         self.guest_to_host.mark()
+    }
+
+    pub fn follow_guest_switch_into(
+        &mut self,
+        target: BackgroundTestSession,
+    ) -> (ConnectToSession, BackgroundTestSession) {
+        let guest_terminal = self.guest_terminal.clone();
+        self.guest
+            .follow_switch_into_preparing(target, |client| guest_terminal.attach(client))
     }
 
     pub fn wait_for_guest_to_announce(&self) {
@@ -652,7 +697,7 @@ fn spawn_guest_to_host(
 
 fn spawn_host_to_guest(
     host_stdin_rx: Receiver<Vec<u8>>,
-    guest_stdin_tx: Sender<Vec<u8>>,
+    guest_stdin_target: Arc<Mutex<Sender<Vec<u8>>>>,
     log: FrameLog,
 ) -> JoinHandle<()> {
     thread::Builder::new()
@@ -666,9 +711,8 @@ fn spawn_host_to_guest(
                         log.push(message);
                     }
                 }
-                if guest_stdin_tx.send(bytes).is_err() {
-                    break;
-                }
+                let guest_stdin_tx = guest_stdin_target.lock().unwrap().clone();
+                let _ = guest_stdin_tx.send(bytes);
             }
         })
         .unwrap()
