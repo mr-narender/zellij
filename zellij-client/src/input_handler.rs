@@ -49,9 +49,9 @@ fn termwiz_mouse_convert(original_event: &mut MouseEvent, event: &TermwizMouseEv
         && button_bits.contains(MouseButtons::WHEEL_POSITIVE);
     original_event.wheel_down = button_bits.contains(MouseButtons::VERT_WHEEL)
         && !button_bits.contains(MouseButtons::WHEEL_POSITIVE);
-    original_event.wheel_right = button_bits.contains(MouseButtons::HORZ_WHEEL)
-        && button_bits.contains(MouseButtons::WHEEL_POSITIVE);
     original_event.wheel_left = button_bits.contains(MouseButtons::HORZ_WHEEL)
+        && button_bits.contains(MouseButtons::WHEEL_POSITIVE);
+    original_event.wheel_right = button_bits.contains(MouseButtons::HORZ_WHEEL)
         && !button_bits.contains(MouseButtons::WHEEL_POSITIVE);
 
     let mods = &event.modifiers;
@@ -161,8 +161,6 @@ impl InputHandler {
     fn handle_input(&mut self) {
         let mut err_ctx = OPENCALLS.with(|ctx| *ctx.borrow());
         err_ctx.add_call(ContextType::StdinHandler);
-        let bracketed_paste_start = vec![27, 91, 50, 48, 48, 126]; // \u{1b}[200~
-        let bracketed_paste_end = vec![27, 91, 50, 48, 49, 126]; // \u{1b}[201~
         if self.options.mouse_mode.unwrap_or(true) {
             self.os_input.enable_mouse().non_fatal();
             self.mouse_mode_active = true;
@@ -199,26 +197,9 @@ impl InputHandler {
                         InputEvent::Paste(pasted_text) => {
                             if self.mode == InputMode::Normal || self.mode == InputMode::Locked {
                                 self.dispatch_action(
-                                    Action::Write {
-                                        key_with_modifier: None,
-                                        bytes: bracketed_paste_start.clone(),
-                                        is_kitty_keyboard_protocol: false,
-                                    },
-                                    None,
-                                );
-                                self.dispatch_action(
-                                    Action::Write {
-                                        key_with_modifier: None,
-                                        bytes: pasted_text.as_bytes().to_vec(),
-                                        is_kitty_keyboard_protocol: false,
-                                    },
-                                    None,
-                                );
-                                self.dispatch_action(
-                                    Action::Write {
-                                        key_with_modifier: None,
-                                        bytes: bracketed_paste_end.clone(),
-                                        is_kitty_keyboard_protocol: false,
+                                    Action::Paste {
+                                        chars: pasted_text.clone(),
+                                        pane_id: None,
                                     },
                                     None,
                                 );
@@ -242,6 +223,14 @@ impl InputHandler {
                             if self.mode == InputMode::RenamePane {
                                 self.dispatch_action(
                                     Action::PaneNameInput {
+                                        input: pasted_text.as_bytes().to_vec(),
+                                    },
+                                    None,
+                                );
+                            }
+                            if self.mode == InputMode::RenameSession {
+                                self.dispatch_action(
+                                    Action::SessionNameInput {
                                         input: pasted_text.as_bytes().to_vec(),
                                     },
                                     None,
@@ -293,6 +282,11 @@ impl InputHandler {
                 Ok((InputInstruction::HostTerminalFocusChanged(focused), _error_context)) => {
                     self.os_input
                         .send_to_server(ClientToServerMsg::HostTerminalFocusChanged { focused });
+                },
+                Ok((InputInstruction::HostTerminalClosed, _error_context)) => {
+                    let action = self.options.on_force_close.unwrap_or_default().into();
+                    self.dispatch_action(action, None);
+                    self.should_exit = true;
                 },
                 Ok((InputInstruction::Exit, _error_context)) => {
                     self.should_exit = true;
@@ -354,7 +348,10 @@ impl InputHandler {
             },
             AnsiStdinInstruction::KittyGraphicsSupport(supported) => {
                 self.os_input
-                    .send_to_server(ClientToServerMsg::KittyGraphicsSupport { supported });
+                    .send_to_server(ClientToServerMsg::KittyGraphicsSupport {
+                        supported,
+                        local_media: false,
+                    });
             },
             AnsiStdinInstruction::KittyZlibSupport(supported) => {
                 self.os_input
@@ -364,11 +361,30 @@ impl InputHandler {
                 self.os_input
                     .send_to_server(ClientToServerMsg::SixelSupport { supported });
             },
+            AnsiStdinInstruction::GraphemeClusterMode(value) => {
+                let _ = self
+                    .send_client_instructions
+                    .send(ClientInstruction::OuterGraphemeClusterMode(value));
+            },
+            AnsiStdinInstruction::ProgramStatusSupport => {
+                let _ = self
+                    .send_client_instructions
+                    .send(ClientInstruction::HostProgramStatusSupported);
+            },
+            AnsiStdinInstruction::TerminalName(name) => {
+                if nested_session::is_zellij_terminal_name(&name) {
+                    self.nested_reannounce.note_host_is_zellij();
+                }
+            },
         }
     }
     fn handle_nested_session_frame_from_host(&mut self, payload_bytes: Vec<u8>) {
         self.nested_reannounce.note_host_contact();
-        match nested_session::decode_payload(&payload_bytes) {
+        let decoded = nested_session::decode_payload(&payload_bytes);
+        if let Some(message) = decoded.as_ref() {
+            self.os_input.note_host_message(message);
+        }
+        match decoded {
             Some(NestedSessionMessage::Ping) => {
                 self.send_client_instructions
                     .send(ClientInstruction::EmitNestedSessionFrame(
