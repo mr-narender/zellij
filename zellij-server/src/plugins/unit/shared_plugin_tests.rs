@@ -1,29 +1,26 @@
 use super::plugin_tests::create_plugin_thread;
+use crate::panes::PaneId;
 use crate::plugins::{PluginId, PluginInstruction};
 use crate::screen::ScreenInstruction;
+use crate::session_layout_metadata::{PaneLayoutMetadata, SessionLayoutMetadata};
 use crate::ClientId;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tempfile::tempdir;
 use zellij_utils::channels::{Receiver, SenderWithContext};
-use zellij_utils::data::{BareKey, Event, KeyWithModifier, PermissionStatus};
+use zellij_utils::data::{BareKey, Event, KeyWithModifier, OutsideClick, PermissionStatus};
 use zellij_utils::errors::ErrorContext;
+use zellij_utils::input::command::RunCommand;
 use zellij_utils::input::layout::{
-    PluginUserConfiguration, RunPlugin, RunPluginLocation, RunPluginOrAlias,
+    PluginUserConfiguration, Run, RunPlugin, RunPluginLocation, RunPluginOrAlias,
 };
-use zellij_utils::pane_size::Size;
+use zellij_utils::pane_size::{Dimension, PaneGeom, Size};
 
 type Renders = HashMap<(PluginId, ClientId), String>;
 
 fn fixture_path(name: &str) -> PathBuf {
-    PathBuf::from(format!(
-        "{}/../target/e2e-data/plugins/{}.wasm",
-        std::env::var_os("CARGO_MANIFEST_DIR")
-            .unwrap()
-            .to_string_lossy(),
-        name
-    ))
+    super::plugin_tests::e2e_plugin_path(name)
 }
 
 fn shared_fixture(configuration: &[(&str, &str)]) -> RunPluginOrAlias {
@@ -83,6 +80,10 @@ struct ScreenLog {
     cache_path: PathBuf,
     renders: Renders,
     render_log: Vec<(PluginId, ClientId, String)>,
+    collapsed: HashSet<PaneId>,
+    granted: Vec<PluginId>,
+    /// The plugin panes the session has, for a plugin's layout dump.
+    dump_slots: Vec<PluginId>,
 }
 
 impl ScreenLog {
@@ -97,6 +98,9 @@ impl ScreenLog {
             cache_path,
             renders: HashMap::new(),
             render_log: vec![],
+            collapsed: HashSet::new(),
+            granted: vec![],
+            dump_slots: vec![],
         }
     }
     fn receive_one(&mut self, timeout: Duration) {
@@ -117,6 +121,7 @@ impl ScreenLog {
                 }
             },
             ScreenInstruction::RequestPluginPermissions(plugin_id, plugin_permission) => {
+                self.granted.push(plugin_id);
                 let _ = self
                     .plugin_thread_sender
                     .send(PluginInstruction::PermissionRequestResult(
@@ -126,6 +131,57 @@ impl ScreenLog {
                         PermissionStatus::Granted,
                         Some(self.cache_path.clone()),
                     ));
+            },
+            ScreenInstruction::SetPaneCollapsed(pane_id, true) => {
+                self.collapsed.insert(pane_id);
+            },
+            // As the screen does, through the pty thread: the session's panes, here a command
+            // pane and `dump_slots` stacked one under the other, for the plugin thread to dump.
+            ScreenInstruction::DumpLayoutToPlugin {
+                plugin_id,
+                response_channel,
+                ..
+            } => {
+                let mut row = 0;
+                let mut pane = |id: PaneId, run: Run| {
+                    let geom = PaneGeom {
+                        y: row,
+                        rows: Dimension::fixed(10),
+                        cols: Dimension::fixed(80),
+                        ..Default::default()
+                    };
+                    row += 10;
+                    PaneLayoutMetadata::new(
+                        id,
+                        geom,
+                        false,
+                        Some(run),
+                        None,
+                        false,
+                        None,
+                        vec![],
+                        None,
+                        None,
+                        Default::default(),
+                    )
+                };
+                let mut panes = vec![pane(
+                    PaneId::Terminal(1),
+                    Run::Command(RunCommand::new(PathBuf::from("htop"))),
+                )];
+                for slot_id in &self.dump_slots {
+                    let plugin = Run::Plugin(shared_fixture(&[("label", "a")]));
+                    panes.push(pane(PaneId::Plugin(*slot_id), plugin));
+                }
+                let mut session_layout_metadata = SessionLayoutMetadata::default();
+                session_layout_metadata.add_tab("tab".to_owned(), true, false, panes, vec![]);
+                let _ = self
+                    .plugin_thread_sender
+                    .send(PluginInstruction::DumpLayoutToPlugin {
+                        session_layout_metadata,
+                        plugin_id,
+                        response_channel,
+                    });
             },
             _ => {},
         }
@@ -138,6 +194,15 @@ impl ScreenLog {
                     "timed out waiting for: {}, renders: {:#?}",
                     description, self.renders
                 );
+            }
+            self.receive_one(Duration::from_millis(100));
+        }
+    }
+    fn wait_for_grants(&mut self, count: usize) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while self.granted.len() < count {
+            if Instant::now() > deadline {
+                panic!("timed out waiting for {} permission grants", count);
             }
             self.receive_one(Duration::from_millis(100));
         }
@@ -472,6 +537,99 @@ pub fn shared_plugin_slot_commands_are_checked() {
 
 #[test]
 #[ignore]
+pub fn shared_plugin_collapses_the_slot_it_renders() {
+    let (sender, mut screen, teardown, _temp_folder) = start();
+    let client_id = 1;
+    let _ = sender.send(PluginInstruction::AddClient(client_id));
+    load(
+        &sender,
+        shared_fixture(&[("label", "a"), ("collapse_on_render", "true")]),
+        0,
+        client_id,
+    );
+    load(
+        &sender,
+        shared_fixture(&[("label", "b"), ("collapse_on_render", "true")]),
+        1,
+        client_id,
+    );
+    screen.wait_until("two slots rendered", |renders| {
+        slots_of_client(renders, client_id).len() == 2
+    });
+    let slots = slots_of_client(&screen.renders, client_id);
+    let expected: HashSet<PaneId> = slots
+        .iter()
+        .map(|slot_id| PaneId::Plugin(*slot_id))
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while screen.collapsed != expected && Instant::now() < deadline {
+        screen.receive_one(Duration::from_millis(100));
+    }
+    teardown();
+    assert_eq!(
+        screen.collapsed, expected,
+        "each slot collapses its own pane, not the instance's"
+    );
+}
+
+#[test]
+#[ignore]
+pub fn shared_plugin_collapses_a_slot_by_id() {
+    let (sender, mut screen, teardown, _temp_folder) = start();
+    let client_id = 1;
+    let _ = sender.send(PluginInstruction::AddClient(client_id));
+    load(&sender, shared_fixture(&[("label", "a")]), 0, client_id);
+    load(&sender, shared_fixture(&[("label", "b")]), 1, client_id);
+    screen.wait_until("two slots rendered", |renders| {
+        slots_of_client(renders, client_id).len() == 2
+    });
+    let slots = slots_of_client(&screen.renders, client_id);
+    let _ = sender.send(PluginInstruction::KeybindPipe {
+        name: "collapse_slots".to_owned(),
+        payload: None,
+        plugin: None,
+        args: None,
+        configuration: None,
+        floating: None,
+        pane_id_to_replace: None,
+        pane_title: None,
+        cwd: None,
+        skip_cache: false,
+        cli_client_id: client_id,
+        plugin_and_client_id: Some((slots[0], client_id)),
+        notification_end: None,
+    });
+    screen.wait_until("slot command results rendered", |renders| {
+        field(&renders[&(slots[0], client_id)], "self_commands").contains("Err")
+    });
+    let expected: HashSet<PaneId> = slots
+        .iter()
+        .map(|slot_id| PaneId::Plugin(*slot_id))
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while screen.collapsed != expected && Instant::now() < deadline {
+        screen.receive_one(Duration::from_millis(100));
+    }
+    teardown();
+    assert_eq!(
+        screen.collapsed, expected,
+        "every slot of the plugin is collapsed, from outside of render"
+    );
+    let results = field(&screen.renders[&(slots[0], client_id)], "self_commands");
+    assert!(
+        results.starts_with("[\"Ok(())\", \"Ok(())\""),
+        "own slots are accepted: {}",
+        results
+    );
+    assert!(
+        results.contains("does not belong"),
+        "foreign slot is rejected: {}",
+        results
+    );
+}
+
+#[test]
+#[ignore]
 pub fn legacy_plugin_keeps_one_instance_per_client() {
     let (sender, mut screen, teardown, _temp_folder) = start();
     let _ = sender.send(PluginInstruction::AddClient(1));
@@ -501,4 +659,362 @@ pub fn legacy_plugin_keeps_one_instance_per_client() {
         "the other client's instance did not receive the key"
     );
     assert!(screen.renders[&(plugin_id, 1)].starts_with("Rows: "));
+}
+
+fn settings_entries_observer() -> RunPluginOrAlias {
+    let mut configuration = BTreeMap::new();
+    configuration.insert("subscribe_settings_entries".to_owned(), "true".to_owned());
+    RunPluginOrAlias::RunPlugin(RunPlugin {
+        _allow_exec_host_cmd: false,
+        location: RunPluginLocation::File(fixture_path("fixture-plugin-for-tests")),
+        configuration: PluginUserConfiguration::new(configuration),
+        ..Default::default()
+    })
+}
+
+fn observed_settings_entries(renders: &Renders) -> Option<String> {
+    let rendered = renders
+        .values()
+        .find(|rendered| rendered.starts_with("Rows: "))?;
+    let start = rendered.rfind("PluginSettingsEntries(")?;
+    let end = start + rendered[start..].find("])")? + 2;
+    Some(rendered[start..end].to_owned())
+}
+
+fn pipe_to_slot(
+    sender: &SenderWithContext<PluginInstruction>,
+    name: &str,
+    slot_id: PluginId,
+    client_id: ClientId,
+) {
+    let _ = sender.send(PluginInstruction::KeybindPipe {
+        name: name.to_owned(),
+        payload: None,
+        plugin: None,
+        args: None,
+        configuration: None,
+        floating: None,
+        pane_id_to_replace: None,
+        pane_title: None,
+        cwd: None,
+        skip_cache: false,
+        cli_client_id: client_id,
+        plugin_and_client_id: Some((slot_id, client_id)),
+        notification_end: None,
+    });
+}
+
+fn shared_slot_with_settings_entry(
+    sender: &SenderWithContext<PluginInstruction>,
+    screen: &mut ScreenLog,
+    client_id: ClientId,
+) -> PluginId {
+    load(sender, settings_entries_observer(), 0, client_id);
+    screen.wait_for_grants(1);
+    load(
+        sender,
+        shared_fixture(&[("label", "a"), ("settings_entries", "true")]),
+        1,
+        client_id,
+    );
+    screen.wait_until("the shared slot was granted its permission", |renders| {
+        renders
+            .values()
+            .any(|rendered| field(rendered, "permissions") == "Granted")
+    });
+    let slot_id = *screen
+        .renders
+        .iter()
+        .find(|(_, rendered)| field(rendered, "permissions") == "Granted")
+        .map(|((slot_id, _), _)| slot_id)
+        .unwrap();
+    pipe_to_slot(sender, "register_settings_entry", slot_id, client_id);
+    screen.wait_until("the observer lists the shared plugin's entry", |renders| {
+        observed_settings_entries(renders)
+            .map(|entries| entries.contains("Shared settings"))
+            .unwrap_or(false)
+    });
+    slot_id
+}
+
+#[test]
+#[ignore]
+pub fn a_crashed_shared_plugin_loses_its_settings_entry() {
+    let (sender, mut screen, teardown, _temp_folder) = start();
+    let client_id = 1;
+    let _ = sender.send(PluginInstruction::AddClient(client_id));
+    let slot_id = shared_slot_with_settings_entry(&sender, &mut screen, client_id);
+    pipe_to_slot(&sender, "panic", slot_id, client_id);
+    screen.wait_until("the observer no longer lists the entry", |renders| {
+        observed_settings_entries(renders).as_deref() == Some("PluginSettingsEntries([])")
+    });
+    teardown();
+}
+
+#[test]
+#[ignore]
+pub fn a_shared_plugin_reloaded_by_url_loses_its_settings_entry() {
+    let (sender, mut screen, teardown, _temp_folder) = start();
+    let client_id = 1;
+    let _ = sender.send(PluginInstruction::AddClient(client_id));
+    shared_slot_with_settings_entry(&sender, &mut screen, client_id);
+    let _ = sender.send(PluginInstruction::Reload(
+        Some(false),
+        None,
+        shared_fixture(&[("label", "a"), ("settings_entries", "true")]),
+        1,
+        Size { cols: 80, rows: 5 },
+        None,
+    ));
+    screen.wait_until("the observer no longer lists the entry", |renders| {
+        observed_settings_entries(renders).as_deref() == Some("PluginSettingsEntries([])")
+    });
+    teardown();
+}
+
+fn fixture_url() -> String {
+    RunPluginLocation::File(fixture_path("fixture-shared-plugin-for-tests")).display()
+}
+
+fn labelled(label: &str) -> Option<BTreeMap<String, String>> {
+    Some(BTreeMap::from([("label".to_owned(), label.to_owned())]))
+}
+
+/// The fixture as zellij reads it from its URL (from a config file, a keybind), for tests that
+/// then send to it by URL: the URL's path is normalized (`zellij-server/../target` becomes
+/// `target`), so a message naming the fixture by URL only finds a fixture loaded the same way.
+fn shared_fixture_from_url(label: &str) -> RunPluginOrAlias {
+    RunPluginOrAlias::from_url(&fixture_url(), &labelled(label), None, None).unwrap()
+}
+
+/// A keybind's `MessagePlugin` to the fixture by its URL, pressed by `client_id`.
+fn keybind_message(sender: &SenderWithContext<PluginInstruction>, name: &str, client_id: ClientId) {
+    let _ = sender.send(PluginInstruction::KeybindPipe {
+        name: name.to_owned(),
+        payload: None,
+        plugin: Some(fixture_url()),
+        args: None,
+        configuration: labelled("a"),
+        floating: None,
+        pane_id_to_replace: None,
+        pane_title: None,
+        cwd: None,
+        skip_cache: false,
+        cli_client_id: client_id,
+        plugin_and_client_id: None,
+        notification_end: None,
+    });
+}
+
+/// `zellij pipe --plugin` to the fixture, from the CLI's own client `cli_client_id`.
+fn cli_message(sender: &SenderWithContext<PluginInstruction>, name: &str, cli_client_id: ClientId) {
+    let _ = sender.send(PluginInstruction::CliPipe {
+        pipe_id: format!("{}_pipe", name),
+        name: name.to_owned(),
+        payload: None,
+        plugin: Some(fixture_url()),
+        args: None,
+        configuration: labelled("a"),
+        floating: None,
+        pane_id_to_replace: None,
+        pane_title: None,
+        cwd: None,
+        skip_cache: false,
+        cli_client_id,
+        caller_pane_id: None,
+        popup: None,
+        popup_focused: true,
+        popup_capture_all_keys: false,
+        popup_outside_click: OutsideClick::Block,
+    });
+}
+
+/// The fixture's `name` field once it has `count` entries, in any render.
+fn recorded(renders: &Renders, name: &str, count: usize) -> Option<String> {
+    renders
+        .values()
+        .map(|rendered| field(rendered, name))
+        .find(|list| *list != "[]" && list.matches(',').count() + 1 == count)
+        .map(str::to_owned)
+}
+
+#[test]
+#[ignore]
+pub fn shared_plugin_gets_a_keybind_message_as_the_client_that_pressed_the_key() {
+    let (sender, mut screen, teardown, _temp_folder) = start();
+    let _ = sender.send(PluginInstruction::AddClient(1));
+    let _ = sender.send(PluginInstruction::AddClient(2));
+    load(&sender, shared_fixture_from_url("a"), 0, 1);
+    screen.wait_until("slot rendered", |renders| {
+        slots_of_client(renders, 1).len() == 1
+    });
+    keybind_message(&sender, "record_client", 2);
+    screen.wait_until("the keybind's message recorded", |renders| {
+        recorded(renders, "pipes", 1).is_some()
+    });
+    cli_message(&sender, "record_client", 3);
+    screen.wait_until("the CLI's message recorded", |renders| {
+        recorded(renders, "pipes", 2).is_some()
+    });
+    teardown();
+    assert_eq!(
+        recorded(&screen.renders, "pipes", 2).as_deref(),
+        Some("[Some(2), None]"),
+        "the keybind's message comes as the client that pressed the key, the CLI's as none"
+    );
+}
+
+#[test]
+#[ignore]
+pub fn shared_plugin_gets_a_timer_as_the_client_that_set_it() {
+    let (sender, mut screen, teardown, _temp_folder) = start();
+    let _ = sender.send(PluginInstruction::AddClient(1));
+    let _ = sender.send(PluginInstruction::AddClient(2));
+    load(&sender, shared_fixture_from_url("a"), 0, 1);
+    screen.wait_until("slot rendered", |renders| {
+        slots_of_client(renders, 1).len() == 1
+    });
+    keybind_message(&sender, "set_timer", 2);
+    screen.wait_until("the first timer fired", |renders| {
+        recorded(renders, "timers", 1).is_some()
+    });
+    cli_message(&sender, "set_timer", 3);
+    screen.wait_until("the second timer fired", |renders| {
+        recorded(renders, "timers", 2).is_some()
+    });
+    teardown();
+    assert_eq!(
+        recorded(&screen.renders, "timers", 2).as_deref(),
+        Some("[Some(2), None]"),
+        "a timer set while acting for client 2 comes as client 2, one set as no client as none, \
+         not as the client the plugin falls back to (1)"
+    );
+}
+
+#[test]
+#[ignore]
+pub fn shared_plugin_is_left_out_of_its_own_layout_dump() {
+    let (sender, mut screen, teardown, _temp_folder) = start();
+    let client_id = 1;
+    let _ = sender.send(PluginInstruction::AddClient(client_id));
+    load(
+        &sender,
+        shared_fixture(&[("label", "a"), ("read_state", "true")]),
+        0,
+        client_id,
+    );
+    load(
+        &sender,
+        shared_fixture(&[("label", "b"), ("read_state", "true")]),
+        1,
+        client_id,
+    );
+    screen.wait_until("two slots rendered, the permission granted", |renders| {
+        let slots = slots_of_client(renders, client_id);
+        slots.len() == 2
+            && slots
+                .iter()
+                .all(|slot_id| field(&renders[&(*slot_id, client_id)], "permissions") == "Granted")
+    });
+    let slots = slots_of_client(&screen.renders, client_id);
+    screen.dump_slots = slots.clone();
+    let _ = sender.send(PluginInstruction::KeybindPipe {
+        name: "dump_layout".to_owned(),
+        payload: None,
+        plugin: None,
+        args: None,
+        configuration: None,
+        floating: None,
+        pane_id_to_replace: None,
+        pane_title: None,
+        cwd: None,
+        skip_cache: false,
+        cli_client_id: client_id,
+        plugin_and_client_id: Some((slots[0], client_id)),
+        notification_end: None,
+    });
+    screen.wait_until("the dump recorded", |renders| {
+        field(&renders[&(slots[0], client_id)], "dump") != "none"
+    });
+    teardown();
+    assert_eq!(
+        field(&screen.renders[&(slots[0], client_id)], "dump"),
+        "0/1",
+        "none of the plugin's own panes is in its dump, the command pane is"
+    );
+}
+
+#[test]
+#[ignore]
+pub fn a_command_the_plugin_has_no_permission_for_answers_its_failure() {
+    let (sender, mut screen, teardown, _temp_folder) = start();
+    let client_id = 1;
+    let _ = sender.send(PluginInstruction::AddClient(client_id));
+    load(&sender, shared_fixture(&[("label", "a")]), 0, client_id);
+    screen.wait_until("slot rendered", |renders| {
+        slots_of_client(renders, client_id).len() == 1
+    });
+    let slot_id = slots_of_client(&screen.renders, client_id)[0];
+    pipe_to_slot(&sender, "focused_pane", slot_id, client_id);
+    screen.wait_until("the answer recorded", |renders| {
+        field(&renders[&(slot_id, client_id)], "focused") != "none"
+    });
+    teardown();
+    let answer = field(&screen.renders[&(slot_id, client_id)], "focused");
+    assert!(
+        answer.starts_with("Err(") && answer.contains("permission"),
+        "without the permission, the plugin gets an error, and doesn't panic: {answer}"
+    );
+}
+
+#[test]
+#[ignore]
+pub fn a_layout_that_doesnt_parse_answers_no_tabs() {
+    let (sender, mut screen, teardown, _temp_folder) = start();
+    let client_id = 1;
+    let _ = sender.send(PluginInstruction::AddClient(client_id));
+    load(
+        &sender,
+        shared_fixture(&[("label", "a"), ("change_state", "true")]),
+        0,
+        client_id,
+    );
+    screen.wait_until("slot rendered, the permission granted", |renders| {
+        let slots = slots_of_client(renders, client_id);
+        slots.len() == 1 && field(&renders[&(slots[0], client_id)], "permissions") == "Granted"
+    });
+    let slot_id = slots_of_client(&screen.renders, client_id)[0];
+    pipe_to_slot(&sender, "bad_layout", slot_id, client_id);
+    screen.wait_until("the answer recorded", |renders| {
+        field(&renders[&(slot_id, client_id)], "new_tabs") != "none"
+    });
+    teardown();
+    assert_eq!(
+        field(&screen.renders[&(slot_id, client_id)], "new_tabs"),
+        "[]",
+        "the plugin gets no tabs, and doesn't panic"
+    );
+}
+
+#[test]
+#[ignore]
+pub fn an_action_a_plugin_cant_run_is_an_error() {
+    let (sender, mut screen, teardown, _temp_folder) = start();
+    let client_id = 1;
+    let _ = sender.send(PluginInstruction::AddClient(client_id));
+    load(&sender, shared_fixture(&[("label", "a")]), 0, client_id);
+    screen.wait_until("slot rendered", |renders| {
+        slots_of_client(renders, client_id).len() == 1
+    });
+    let slot_id = slots_of_client(&screen.renders, client_id)[0];
+    pipe_to_slot(&sender, "unsendable_action", slot_id, client_id);
+    screen.wait_until("the result recorded", |renders| {
+        field(&renders[&(slot_id, client_id)], "action") != "none"
+    });
+    teardown();
+    assert_eq!(
+        field(&screen.renders[&(slot_id, client_id)], "action"),
+        "Err(\"zellij_can't_run_ListClients_from_a_plugin:_Unsupported_action\")",
+        "the plugin gets an error, and doesn't panic"
+    );
 }
